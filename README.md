@@ -71,7 +71,7 @@ Run `blood-matrix --help` or `blood-matrix-screensaver --help` for the complete 
    ```
 2. **Add Hyprland fullscreen window rules** (e.g. `~/.config/hypr/blood-matrix.lua`, required from `~/.config/hypr/hyprland.lua`):
    ```lua
-   o.window("org\\.blood-matrix\\.screensaver", {
+   o.window("^org\\.blood-matrix\\.screensaver(\\..+)?$", {
      float = true,
      fullscreen = true,
      opacity = "1 1",
@@ -79,6 +79,13 @@ Run `blood-matrix --help` or `blood-matrix-screensaver --help` for the complete 
      animation = "fade",
      tag = "-default-opacity",
    })
+
+   for _, mon in ipairs(hl.get_monitors()) do
+     local escaped = mon.name:gsub("([%-%.%+%[%]%(%)%$%^%%%?%*])", "\\%1")
+     o.window("^org\\.blood-matrix\\.screensaver\\." .. escaped .. "$", {
+       monitor = mon.name,
+     })
+   end
    ```
 3. **Wire into Omarchy idle & menu** (update-safe, without modifying `/usr/share/omarchy/`):
    - Run `omarchy plugin clone omarchy.idle` to create `~/.config/omarchy/plugins/<username>.idle/Service.qml`, then replace `omarchy-launch-screensaver` with `blood-matrix-screensaver` and the stop command with `["blood-matrix-screensaver", "--stop"]`.

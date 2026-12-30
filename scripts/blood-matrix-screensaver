@@ -7,13 +7,15 @@
 
 set -euo pipefail
 
-APP_CLASS="org.blood-matrix.screensaver"
-APP_TITLE="Blood Matrix Screensaver"
+APP_CLASS_BASE="org.blood-matrix.screensaver"
+APP_TITLE_PREFIX="Blood Matrix Screensaver"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
 PID_FILE="$RUNTIME_DIR/blood-matrix-screensaver.pid"
 # Leave unset by default so the terminal inherits your configured font family and size.
 FONT_FAMILY="${BLOOD_MATRIX_FONT_FAMILY:-}"
 FONT_SIZE="${BLOOD_MATRIX_FONT_SIZE:-}"
+# Minimum Hyprland cursor movement (Manhattan pixels) required to dismiss, ignoring sensor jitter.
+MOUSE_THRESHOLD_PX="${BLOOD_MATRIX_MOUSE_THRESHOLD_PX:-24}"
 
 stop_running() {
   if [[ -f "$PID_FILE" ]]; then
@@ -24,7 +26,7 @@ stop_running() {
     fi
     rm -f "$PID_FILE"
   fi
-  pkill -f "$APP_CLASS" 2>/dev/null || true
+  pkill -f "$APP_CLASS_BASE" 2>/dev/null || true
   pkill -f "blood-matrix --screensaver" 2>/dev/null || true
   hyprctl keyword cursor:invisible false >/dev/null 2>&1 || true
 }
@@ -83,9 +85,10 @@ Options:
   -h, --help             Show this help
 
 Environment variables:
-  BLOOD_MATRIX_FONT_FAMILY      Default override for --font-family
-  BLOOD_MATRIX_FONT_SIZE        Default override for --font-size
-  BLOOD_MATRIX_SCREENSAVER_ARGS Extra flags passed to blood-matrix
+  BLOOD_MATRIX_FONT_FAMILY        Default override for --font-family
+  BLOOD_MATRIX_FONT_SIZE          Default override for --font-size
+  BLOOD_MATRIX_MOUSE_THRESHOLD_PX Minimum pointer movement in px to dismiss (default: 24)
+  BLOOD_MATRIX_SCREENSAVER_ARGS   Extra flags passed to blood-matrix
 EOF
       exit 0
       ;;
@@ -132,7 +135,6 @@ fi
 echo "$$" > "$PID_FILE"
 
 CHILD_PIDS=()
-FOCUSED_MONITOR="$(hyprctl monitors -j | jq -r '.[] | select(.focused == true) | .name' | head -n1)"
 CLEANED_UP=0
 
 cleanup() {
@@ -143,12 +145,9 @@ cleanup() {
   for pid in "${CHILD_PIDS[@]}"; do
     kill -TERM "$pid" 2>/dev/null || true
   done
-  pkill -f "$APP_CLASS" 2>/dev/null || true
+  pkill -f "$APP_CLASS_BASE" 2>/dev/null || true
   pkill -f "blood-matrix --screensaver" 2>/dev/null || true
   hyprctl keyword cursor:invisible false >/dev/null 2>&1 || true
-  if [[ -n "$FOCUSED_MONITOR" ]]; then
-    hyprctl dispatch focusmonitor "$FOCUSED_MONITOR" >/dev/null 2>&1 || true
-  fi
   rm -f "$PID_FILE"
 }
 
@@ -159,145 +158,195 @@ if command -v xdg-terminal-exec >/dev/null 2>&1; then
   TERMINAL_ID="$(xdg-terminal-exec --print-id 2>/dev/null || true)"
 fi
 
-launch_kitty() {
-  local opts=(
-    --class "$APP_CLASS"
-    --title "$APP_TITLE"
-    --start-as=fullscreen
-    -o "background=#000000"
-    -o "background_opacity=1.0"
-    -o "window_padding_width=0"
-    -o "remember_window_size=no"
-    -o "confirm_os_window_close=0"
-    -o "mouse_hide_wait=0.1"
-  )
-  if [[ -n "$FONT_FAMILY" ]]; then
-    opts+=(-o "font_family=$FONT_FAMILY")
-  fi
-  if [[ -n "$FONT_SIZE" ]]; then
-    opts+=(-o "font_size=$FONT_SIZE")
-  fi
-  kitty "${opts[@]}" "$@" &
-}
+build_terminal_argv() {
+  local app_class="$1"
+  local title="$2"
+  shift 2
+  local cmd=("$@")
+  TERM_ARGV=()
 
-launch_foot() {
-  local opts=(
-    --app-id "$APP_CLASS"
-    --title "$APP_TITLE"
-    --fullscreen
-    -o "colors.background=000000"
-    -o "colors.alpha=1.0"
-    -o "main.pad=0x0"
-    -o "mouse.hide-when-typing=yes"
-  )
-  if [[ -n "$FONT_FAMILY" && -n "$FONT_SIZE" ]]; then
-    opts+=(--font "${FONT_FAMILY}:size=${FONT_SIZE}")
-  elif [[ -n "$FONT_FAMILY" ]]; then
-    opts+=(--font "$FONT_FAMILY")
-  elif [[ -n "$FONT_SIZE" ]]; then
-    opts+=(--font "monospace:size=${FONT_SIZE}")
-  fi
-  foot "${opts[@]}" "$@" &
-}
-
-launch_alacritty() {
-  local opts=(
-    --class "$APP_CLASS"
-    --title "$APP_TITLE"
-    -o 'window.startup_mode="Fullscreen"'
-    -o 'window.padding.x=0'
-    -o 'window.padding.y=0'
-    -o 'window.opacity=1.0'
-    -o 'colors.primary.background="#000000"'
-  )
-  if [[ -n "$FONT_FAMILY" ]]; then
-    opts+=(-o "font.normal.family=\"$FONT_FAMILY\"")
-  fi
-  if [[ -n "$FONT_SIZE" ]]; then
-    opts+=(-o "font.size=$FONT_SIZE")
-  fi
-  alacritty "${opts[@]}" -e "$@" &
-}
-
-launch_ghostty() {
-  local opts=(
-    "--class=$APP_CLASS"
-    "--title=$APP_TITLE"
-    --fullscreen=true
-    --background=#000000
-    --background-opacity=1
-    --window-padding-x=0
-    --window-padding-y=0
-  )
-  if [[ -n "$FONT_FAMILY" ]]; then
-    opts+=("--font-family=$FONT_FAMILY")
-  fi
-  if [[ -n "$FONT_SIZE" ]]; then
-    opts+=("--font-size=$FONT_SIZE")
-  fi
-  ghostty "${opts[@]}" -e "$@" &
-}
-
-launch_terminal_for_monitor() {
-  local cmd=("$BLOOD_MATRIX_BIN" --screensaver "${EXTRA_ARGS[@]}")
   case "$TERMINAL_ID" in
     *kitty*)
-      launch_kitty "${cmd[@]}"
+      TERM_ARGV=(
+        kitty
+        --class "$app_class"
+        --title "$title"
+        --start-as=fullscreen
+        -o "background=#000000"
+        -o "background_opacity=1.0"
+        -o "window_padding_width=0"
+        -o "remember_window_size=no"
+        -o "confirm_os_window_close=0"
+        -o "mouse_hide_wait=0.1"
+      )
+      [[ -n "$FONT_FAMILY" ]] && TERM_ARGV+=(-o "font_family=$FONT_FAMILY")
+      [[ -n "$FONT_SIZE" ]] && TERM_ARGV+=(-o "font_size=$FONT_SIZE")
+      TERM_ARGV+=("${cmd[@]}")
       ;;
     *foot*)
-      launch_foot "${cmd[@]}"
+      TERM_ARGV=(
+        foot
+        --app-id "$app_class"
+        --title "$title"
+        --fullscreen
+        -o "colors.background=000000"
+        -o "colors.alpha=1.0"
+        -o "main.pad=0x0"
+        -o "mouse.hide-when-typing=yes"
+      )
+      if [[ -n "$FONT_FAMILY" && -n "$FONT_SIZE" ]]; then
+        TERM_ARGV+=(--font "${FONT_FAMILY}:size=${FONT_SIZE}")
+      elif [[ -n "$FONT_FAMILY" ]]; then
+        TERM_ARGV+=(--font "$FONT_FAMILY")
+      elif [[ -n "$FONT_SIZE" ]]; then
+        TERM_ARGV+=(--font "monospace:size=${FONT_SIZE}")
+      fi
+      TERM_ARGV+=("${cmd[@]}")
       ;;
     *Alacritty*|*alacritty*)
-      launch_alacritty "${cmd[@]}"
+      TERM_ARGV=(
+        alacritty
+        --class "$app_class"
+        --title "$title"
+        -o 'window.startup_mode="Fullscreen"'
+        -o 'window.padding.x=0'
+        -o 'window.padding.y=0'
+        -o 'window.opacity=1.0'
+        -o 'colors.primary.background="#000000"'
+      )
+      [[ -n "$FONT_FAMILY" ]] && TERM_ARGV+=(-o "font.normal.family=\"$FONT_FAMILY\"")
+      [[ -n "$FONT_SIZE" ]] && TERM_ARGV+=(-o "font.size=$FONT_SIZE")
+      TERM_ARGV+=(-e "${cmd[@]}")
       ;;
     *ghostty*)
-      launch_ghostty "${cmd[@]}"
+      TERM_ARGV=(
+        ghostty
+        "--class=$app_class"
+        "--title=$title"
+        --fullscreen=true
+        --background=#000000
+        --background-opacity=1
+        --window-padding-x=0
+        --window-padding-y=0
+      )
+      [[ -n "$FONT_FAMILY" ]] && TERM_ARGV+=("--font-family=$FONT_FAMILY")
+      [[ -n "$FONT_SIZE" ]] && TERM_ARGV+=("--font-size=$FONT_SIZE")
+      TERM_ARGV+=(-e "${cmd[@]}")
       ;;
     *)
       if command -v kitty >/dev/null 2>&1; then
-        launch_kitty "${cmd[@]}"
+        TERM_ARGV=(
+          kitty --class "$app_class" --title "$title" --start-as=fullscreen
+          -o "background=#000000" -o "background_opacity=1.0" -o "window_padding_width=0"
+          -o "confirm_os_window_close=0"
+        )
+        [[ -n "$FONT_FAMILY" ]] && TERM_ARGV+=(-o "font_family=$FONT_FAMILY")
+        [[ -n "$FONT_SIZE" ]] && TERM_ARGV+=(-o "font_size=$FONT_SIZE")
+        TERM_ARGV+=("${cmd[@]}")
       elif command -v foot >/dev/null 2>&1; then
-        launch_foot "${cmd[@]}"
+        TERM_ARGV=(
+          foot --app-id "$app_class" --title "$title" --fullscreen
+          -o "colors.background=000000" -o "colors.alpha=1.0" -o "main.pad=0x0"
+        )
+        [[ -n "$FONT_FAMILY" ]] && TERM_ARGV+=(--font "$FONT_FAMILY")
+        TERM_ARGV+=("${cmd[@]}")
       else
         echo "blood-matrix-screensaver: unsupported terminal '$TERMINAL_ID'" >&2
         exit 1
       fi
       ;;
   esac
-  CHILD_PIDS+=("$!")
 }
+
+# Read every enabled monitor's connector name and focus state.
+# Each monitor gets a dedicated app-id `org.blood-matrix.screensaver.<MONITOR>` routed directly
+# by Hyprland's blood-matrix.lua window rules — no `focusmonitor` cursor warping needed.
+MON_ROWS=()
+while IFS=$'\t' read -r m_name m_focused; do
+  [[ -n "$m_name" ]] && MON_ROWS+=("${m_name}"$'\t'"${m_focused}")
+done < <(hyprctl monitors -j | jq -r '.[] | select(.disabled == false) | [.name, (.focused | tostring)] | @tsv')
+
+EXPECTED="${#MON_ROWS[@]}"
+if (( EXPECTED == 0 )); then
+  exit 0
+fi
+
+# Launch non-focused monitors first, focused monitor last so keyboard focus lands on the focused display.
+ORDERED_MONS=()
+for row in "${MON_ROWS[@]}"; do
+  IFS=$'\t' read -r _m m_focused <<< "$row"
+  [[ "$m_focused" != "true" ]] && ORDERED_MONS+=("$row")
+done
+for row in "${MON_ROWS[@]}"; do
+  IFS=$'\t' read -r _m m_focused <<< "$row"
+  [[ "$m_focused" == "true" ]] && ORDERED_MONS+=("$row")
+done
 
 hyprctl keyword cursor:invisible true >/dev/null 2>&1 || true
 
-MONITORS="$(hyprctl monitors -j | jq -r '.[] | select(.disabled == false) | .name')"
-for mon in $MONITORS; do
-  hyprctl dispatch focusmonitor "$mon" >/dev/null 2>&1 || true
-  launch_terminal_for_monitor
-  sleep 0.12
+for row in "${ORDERED_MONS[@]}"; do
+  IFS=$'\t' read -r m_name _m_focused <<< "$row"
+  app_class="${APP_CLASS_BASE}.${m_name}"
+  title="${APP_TITLE_PREFIX} (${m_name})"
+
+  # Pass --no-focus-dismiss so unfocused monitors don't self-exit when another monitor holds focus.
+  build_terminal_argv "$app_class" "$title" "$BLOOD_MATRIX_BIN" --screensaver --no-focus-dismiss "${EXTRA_ARGS[@]}"
+  "${TERM_ARGV[@]}" >/dev/null 2>&1 &
+  CHILD_PIDS+=("$!")
 done
 
-if [[ -n "$FOCUSED_MONITOR" ]]; then
-  hyprctl dispatch focusmonitor "$FOCUSED_MONITOR" >/dev/null 2>&1 || true
-fi
+# Wait up to 3 seconds for every monitor's screensaver window to map cleanly.
+spawned=0
+for _ in $(seq 1 30); do
+  spawned="$(hyprctl clients -j 2>/dev/null | jq -r --arg pfx "$APP_CLASS_BASE" '[.[] | select(.class | startswith($pfx))] | length' 2>/dev/null || echo 0)"
+  if (( spawned >= EXPECTED )); then
+    break
+  fi
+  sleep 0.1
+done
 
-# Capture initial cursor position after a short settle window so pointer movement on
-# any monitor (even an unfocused secondary display) dismisses all screensaver windows.
+read_cursor_xy() {
+  local raw
+  raw="$(hyprctl cursorpos 2>/dev/null || true)"
+  raw="${raw// /}"
+  if [[ "$raw" == *,* ]]; then
+    printf '%s %s\n' "${raw%%,*}" "${raw#*,}"
+  fi
+}
+
+# Capture baseline pointer coordinates after launch settles.
 sleep 0.35
-START_CURSOR="$(hyprctl cursorpos 2>/dev/null | tr -d ' ' || true)"
+START_X=""
+START_Y=""
+read -r START_X START_Y < <(read_cursor_xy) || true
 
 while true; do
-  # Exit if any monitor's terminal window closed (keypress, mouse, focus loss).
+  # 1. Exit all monitors if any terminal process exited (keypress, mouse click, etc.).
   for pid in "${CHILD_PIDS[@]}"; do
     if ! kill -0 "$pid" 2>/dev/null; then
       exit 0
     fi
   done
 
-  # Exit if the Hyprland pointer moved on any display.
-  if [[ -n "$START_CURSOR" ]]; then
-    NOW_CURSOR="$(hyprctl cursorpos 2>/dev/null | tr -d ' ' || true)"
-    if [[ -n "$NOW_CURSOR" && "$NOW_CURSOR" != "$START_CURSOR" ]]; then
-      exit 0
+  # 2. Exit if user switched focus away to a non-screensaver window (e.g., workspace switch / Alt-Tab).
+  active_cls="$(hyprctl activewindow -j 2>/dev/null | jq -r '.class // ""' 2>/dev/null || true)"
+  if [[ -n "$active_cls" && "$active_cls" != "$APP_CLASS_BASE"* ]]; then
+    exit 0
+  fi
+
+  # 3. Exit if Hyprland pointer moved past the jitter threshold on any display.
+  if [[ -n "$START_X" && -n "$START_Y" ]]; then
+    NOW_X=""
+    NOW_Y=""
+    read -r NOW_X NOW_Y < <(read_cursor_xy) || true
+    if [[ -n "$NOW_X" && -n "$NOW_Y" ]]; then
+      dx=$(( NOW_X - START_X ))
+      dy=$(( NOW_Y - START_Y ))
+      (( dx < 0 )) && dx=$(( -dx ))
+      (( dy < 0 )) && dy=$(( -dy ))
+      if (( dx + dy >= MOUSE_THRESHOLD_PX )); then
+        exit 0
+      fi
     fi
   fi
 
