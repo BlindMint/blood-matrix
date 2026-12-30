@@ -2,7 +2,7 @@
 # Launch blood-matrix as a fullscreen terminal screensaver across every Hyprland monitor.
 #
 # Usage:
-#   blood-matrix-screensaver [force|--force] [-- EXTRA_BLOOD_MATRIX_ARGS...]
+#   blood-matrix-screensaver [force|--force] [--font-family NAME] [--font-size N] [-- BLOOD_MATRIX_ARGS...]
 #   blood-matrix-screensaver --stop
 
 set -euo pipefail
@@ -11,7 +11,9 @@ APP_CLASS="org.blood-matrix.screensaver"
 APP_TITLE="Blood Matrix Screensaver"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
 PID_FILE="$RUNTIME_DIR/blood-matrix-screensaver.pid"
-FONT_SIZE="${BLOOD_MATRIX_FONT_SIZE:-18}"
+# Leave unset by default so the terminal inherits your configured font family and size.
+FONT_FAMILY="${BLOOD_MATRIX_FONT_FAMILY:-}"
+FONT_SIZE="${BLOOD_MATRIX_FONT_SIZE:-}"
 
 stop_running() {
   if [[ -f "$PID_FILE" ]]; then
@@ -40,13 +42,51 @@ while (( $# > 0 )); do
       FORCE=1
       shift
       ;;
+    --font-family)
+      if (( $# < 2 )); then
+        echo "blood-matrix-screensaver: --font-family requires a value" >&2
+        exit 2
+      fi
+      FONT_FAMILY="$2"
+      shift 2
+      ;;
+    --font-family=*)
+      FONT_FAMILY="${1#*=}"
+      shift
+      ;;
+    --font-size)
+      if (( $# < 2 )); then
+        echo "blood-matrix-screensaver: --font-size requires a value" >&2
+        exit 2
+      fi
+      FONT_SIZE="$2"
+      shift 2
+      ;;
+    --font-size=*)
+      FONT_SIZE="${1#*=}"
+      shift
+      ;;
     --)
       shift
       EXTRA_ARGS+=("$@")
       break
       ;;
     -h|--help)
-      echo "Usage: blood-matrix-screensaver [force|--force|--stop] [-- BLOOD_MATRIX_ARGS...]"
+      cat <<'EOF'
+Usage: blood-matrix-screensaver [OPTIONS] [-- BLOOD_MATRIX_ARGS...]
+
+Options:
+  force, --force         Launch even if Omarchy screensaver toggle is off
+  --stop, stop           Stop running screensaver instances
+  --font-family <NAME>   Override terminal font family (default: terminal setting)
+  --font-size <N>        Override terminal font size (default: terminal setting)
+  -h, --help             Show this help
+
+Environment variables:
+  BLOOD_MATRIX_FONT_FAMILY      Default override for --font-family
+  BLOOD_MATRIX_FONT_SIZE        Default override for --font-size
+  BLOOD_MATRIX_SCREENSAVER_ARGS Extra flags passed to blood-matrix
+EOF
       exit 0
       ;;
     *)
@@ -119,66 +159,105 @@ if command -v xdg-terminal-exec >/dev/null 2>&1; then
   TERMINAL_ID="$(xdg-terminal-exec --print-id 2>/dev/null || true)"
 fi
 
+launch_kitty() {
+  local opts=(
+    --class "$APP_CLASS"
+    --title "$APP_TITLE"
+    --start-as=fullscreen
+    -o "background=#000000"
+    -o "background_opacity=1.0"
+    -o "window_padding_width=0"
+    -o "remember_window_size=no"
+    -o "confirm_os_window_close=0"
+    -o "mouse_hide_wait=0.1"
+  )
+  if [[ -n "$FONT_FAMILY" ]]; then
+    opts+=(-o "font_family=$FONT_FAMILY")
+  fi
+  if [[ -n "$FONT_SIZE" ]]; then
+    opts+=(-o "font_size=$FONT_SIZE")
+  fi
+  kitty "${opts[@]}" "$@" &
+}
+
+launch_foot() {
+  local opts=(
+    --app-id "$APP_CLASS"
+    --title "$APP_TITLE"
+    --fullscreen
+    -o "colors.background=000000"
+    -o "colors.alpha=1.0"
+    -o "main.pad=0x0"
+    -o "mouse.hide-when-typing=yes"
+  )
+  if [[ -n "$FONT_FAMILY" && -n "$FONT_SIZE" ]]; then
+    opts+=(--font "${FONT_FAMILY}:size=${FONT_SIZE}")
+  elif [[ -n "$FONT_FAMILY" ]]; then
+    opts+=(--font "$FONT_FAMILY")
+  elif [[ -n "$FONT_SIZE" ]]; then
+    opts+=(--font "monospace:size=${FONT_SIZE}")
+  fi
+  foot "${opts[@]}" "$@" &
+}
+
+launch_alacritty() {
+  local opts=(
+    --class "$APP_CLASS"
+    --title "$APP_TITLE"
+    -o 'window.startup_mode="Fullscreen"'
+    -o 'window.padding.x=0'
+    -o 'window.padding.y=0'
+    -o 'window.opacity=1.0'
+    -o 'colors.primary.background="#000000"'
+  )
+  if [[ -n "$FONT_FAMILY" ]]; then
+    opts+=(-o "font.normal.family=\"$FONT_FAMILY\"")
+  fi
+  if [[ -n "$FONT_SIZE" ]]; then
+    opts+=(-o "font.size=$FONT_SIZE")
+  fi
+  alacritty "${opts[@]}" -e "$@" &
+}
+
+launch_ghostty() {
+  local opts=(
+    "--class=$APP_CLASS"
+    "--title=$APP_TITLE"
+    --fullscreen=true
+    --background=#000000
+    --background-opacity=1
+    --window-padding-x=0
+    --window-padding-y=0
+  )
+  if [[ -n "$FONT_FAMILY" ]]; then
+    opts+=("--font-family=$FONT_FAMILY")
+  fi
+  if [[ -n "$FONT_SIZE" ]]; then
+    opts+=("--font-size=$FONT_SIZE")
+  fi
+  ghostty "${opts[@]}" -e "$@" &
+}
+
 launch_terminal_for_monitor() {
   local cmd=("$BLOOD_MATRIX_BIN" --screensaver "${EXTRA_ARGS[@]}")
   case "$TERMINAL_ID" in
     *kitty*)
-      kitty \
-        --class "$APP_CLASS" \
-        --title "$APP_TITLE" \
-        --start-as=fullscreen \
-        -o "background=#000000" \
-        -o "background_opacity=1.0" \
-        -o "window_padding_width=0" \
-        -o "font_size=$FONT_SIZE" \
-        -o "remember_window_size=no" \
-        -o "confirm_os_window_close=0" \
-        -o "mouse_hide_wait=0.1" \
-        "${cmd[@]}" &
+      launch_kitty "${cmd[@]}"
       ;;
     *foot*)
-      foot \
-        --app-id "$APP_CLASS" \
-        --title "$APP_TITLE" \
-        --fullscreen \
-        -o "colors.background=000000" \
-        -o "colors.alpha=1.0" \
-        -o "main.pad=0x0" \
-        -o "mouse.hide-when-typing=yes" \
-        "${cmd[@]}" &
+      launch_foot "${cmd[@]}"
       ;;
     *Alacritty*|*alacritty*)
-      alacritty \
-        --class "$APP_CLASS" \
-        --title "$APP_TITLE" \
-        -o 'window.startup_mode="Fullscreen"' \
-        -o 'window.padding.x=0' \
-        -o 'window.padding.y=0' \
-        -o 'window.opacity=1.0' \
-        -o 'colors.primary.background="#000000"' \
-        -o "font.size=$FONT_SIZE" \
-        -e "${cmd[@]}" &
+      launch_alacritty "${cmd[@]}"
       ;;
     *ghostty*)
-      ghostty \
-        "--class=$APP_CLASS" \
-        "--title=$APP_TITLE" \
-        --fullscreen=true \
-        --background=#000000 \
-        --background-opacity=1 \
-        --window-padding-x=0 \
-        --window-padding-y=0 \
-        "--font-size=$FONT_SIZE" \
-        -e "${cmd[@]}" &
+      launch_ghostty "${cmd[@]}"
       ;;
     *)
       if command -v kitty >/dev/null 2>&1; then
-        kitty --class "$APP_CLASS" --title "$APP_TITLE" --start-as=fullscreen \
-          -o "background=#000000" -o "background_opacity=1.0" -o "window_padding_width=0" \
-          -o "font_size=$FONT_SIZE" -o "confirm_os_window_close=0" "${cmd[@]}" &
+        launch_kitty "${cmd[@]}"
       elif command -v foot >/dev/null 2>&1; then
-        foot --app-id "$APP_CLASS" --title "$APP_TITLE" --fullscreen \
-          -o "colors.background=000000" -o "colors.alpha=1.0" -o "main.pad=0x0" "${cmd[@]}" &
+        launch_foot "${cmd[@]}"
       else
         echo "blood-matrix-screensaver: unsupported terminal '$TERMINAL_ID'" >&2
         exit 1
