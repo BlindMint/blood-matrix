@@ -81,8 +81,12 @@ pub struct RainConfig {
 @derive(Copy, std.Eq, std.Show)
 pub struct TrailConfig {
     pub softness: f64 = 0.70,
+    pub fade_strength: f64 = 0.75,
+    pub fade_start: f64 = 0.70,
     pub irregularity: f64 = 0.06,
     pub randomized_cleanup: f64 = 0.30,
+    pub decay_start: f64 = 0.25,
+    pub decay_span: f64 = 1.0,
     pub glyph_change_ms: u64 = 700,
 }
 
@@ -148,17 +152,35 @@ pub struct CliArgs {
     @cli.Command(long: "speed", last_wins: true, value_name: "CPS", help: "Typical highlight speed in cells per second (default: 12.0)")
     pub speed: Option<f64>,
 
+    @cli.Command(long: "speed-var", last_wins: true, value_name: "0..1", help: "Per-stream speed variation fraction (0.0..=1.0, default: 0.45)")
+    pub speed_var: Option<f64>,
+
     @cli.Command(short: "d", long: "density", last_wins: true, value_name: "RATIO", help: "Stream density as a ratio of columns (0.05..=2.0, default: 0.85)")
     pub density: Option<f64>,
 
     @cli.Command(short: "l", long: "length", last_wins: true, value_name: "CELLS", help: "Typical trail length in cells (default: 36)")
     pub length: Option<u64>,
 
+    @cli.Command(long: "length-var", last_wins: true, value_name: "0..1", help: "Per-stream length variation fraction (0.0..=1.0, default: 0.45)")
+    pub length_var: Option<f64>,
+
     @cli.Command(long: "softness", last_wins: true, value_name: "0..1", help: "Trail brightness falloff softness (0.0..=1.0, default: 0.70)")
     pub softness: Option<f64>,
 
+    @cli.Command(long: "fade", last_wins: true, value_name: "0..1", help: "End-of-stream faux-transparency fade strength toward background (0.0..=1.0, default: 0.75)")
+    pub fade: Option<f64>,
+
+    @cli.Command(long: "fade-start", last_wins: true, value_name: "0..1", help: "Trail position where end-of-stream fade begins (0.0..=1.0, default: 0.70)")
+    pub fade_start: Option<f64>,
+
     @cli.Command(long: "decay", last_wins: true, value_name: "0..1", help: "Randomized older-cell trail decay strength (0.0..=1.0, default: 0.30)")
     pub decay: Option<f64>,
+
+    @cli.Command(long: "decay-start", last_wins: true, value_name: "0..1", help: "Protected leading trail fraction before decay begins (0.0..=1.0, default: 0.25)")
+    pub decay_start: Option<f64>,
+
+    @cli.Command(long: "decay-span", last_wins: true, value_name: "0..1", help: "Width of randomized decay zone after --decay-start as a trail fraction (0.0..=1.0, default: 1.0)")
+    pub decay_span: Option<f64>,
 
     @cli.Command(long: "gaps", last_wins: true, value_name: "0..1", help: "Stream gap irregularity fraction (0.0..=0.9, default: 0.06)")
     pub gaps: Option<f64>,
@@ -318,6 +340,10 @@ pub fn config_from_cli(args: CliArgs) -> MatrixConfig fails { ConfigError } {
         cfg.rain.speed_cps = speed_val
     }
 
+    if args.speed_var is .Some(sv_val) {
+        cfg.rain.speed_variation = clamp_f64(sv_val, 0.0, 1.0)
+    }
+
     if args.density is .Some(dens_val) {
         if dens_val < 0.05 || dens_val > 2.0 {
             fail ConfigError { message: "density must be between 0.05 and 2.0" }
@@ -332,12 +358,32 @@ pub fn config_from_cli(args: CliArgs) -> MatrixConfig fails { ConfigError } {
         cfg.rain.length_cells = len_val
     }
 
+    if args.length_var is .Some(lv_val) {
+        cfg.rain.length_variation = clamp_f64(lv_val, 0.0, 1.0)
+    }
+
     if args.softness is .Some(soft_val) {
         cfg.trail.softness = clamp_f64(soft_val, 0.0, 1.0)
     }
 
+    if args.fade is .Some(fade_val) {
+        cfg.trail.fade_strength = clamp_f64(fade_val, 0.0, 1.0)
+    }
+
+    if args.fade_start is .Some(fs_val) {
+        cfg.trail.fade_start = clamp_f64(fs_val, 0.0, 1.0)
+    }
+
     if args.decay is .Some(decay_val) {
         cfg.trail.randomized_cleanup = clamp_f64(decay_val, 0.0, 1.0)
+    }
+
+    if args.decay_start is .Some(ds_val) {
+        cfg.trail.decay_start = clamp_f64(ds_val, 0.0, 1.0)
+    }
+
+    if args.decay_span is .Some(span_val) {
+        cfg.trail.decay_span = clamp_f64(span_val, 0.0, 1.0)
     }
 
     if args.gaps is .Some(gap_val) {

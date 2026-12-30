@@ -67,6 +67,7 @@ pub struct RenderCell {
     pub term_row: u64,
     pub glyph: std.text.Char,
     pub brightness: f64,
+    pub fade: f64,
     pub distance: u64,
     pub is_special: bool,
 }
@@ -90,15 +91,21 @@ pub fn trail_brightness(distance: u64, length: u64, softness: f64) -> f64 {
     0.78 * ((1.0 - amount) + amount * curve)
 }
 
-/// Film-like fade darkening the oldest glyph and the next 2–4 cells at the tail edge.
-pub fn tail_fade_multiplier(index_from_oldest: u64, length: u64) -> f64 {
-    let eff_len = if length == 0 { 1u64 } else { length }
-    let neighbors = clamp_u64((eff_len + 9) / 18, 2, 4)
-    if index_from_oldest > neighbors {
-        1.0
-    } else {
-        0.16 + 0.84 * (index_from_oldest.to_f64() / (neighbors + 1).to_f64())
-    }
+/// Computes end-of-stream faux-transparency fade amount in `[0.0, 1.0]` for a trail cell.
+///
+/// - Returns `0.0` for the leading head (`distance == 0`) and for any cell ahead of `fade_start`.
+/// - Linearly ramps from `0.0` at `fade_start` up to `fade_strength` at the oldest trail position
+///   (`distance == length - 1`), blending the glyph toward the background color.
+pub fn tail_fade_amount(distance: u64, length: u64, fade_start: f64, fade_strength: f64) -> f64 {
+    if distance == 0 || length < 2 { return 0.0 }
+    let strength = clamp_f64(fade_strength, 0.0, 1.0)
+    let start = clamp_f64(fade_start, 0.0, 1.0)
+    if strength <= 0.0 || start >= 1.0 { return 0.0 }
+    let denom = (length - 1).to_f64()
+    let pos = clamp_f64(distance.to_f64() / denom, 0.0, 1.0)
+    if pos <= start { return 0.0 }
+    let t = clamp_f64((pos - start) / (1.0 - start), 0.0, 1.0)
+    strength * t
 }
 
 priv fn floor_i64(x: f64) -> i64 {
@@ -180,7 +187,14 @@ priv fn sim_random_glyph_idx(mut sim: Simulation) -> u32 {
     if n == 0 { 0u32 } else { sim.rng.below(n).to_u32() }
 }
 
-priv fn sim_new_stream(mut sim: Simulation, lane_idx: u64, initial: bool, stream_count: u64) -> Stream {
+priv fn sim_new_stream_in_range(
+    mut sim: Simulation,
+    lane_idx: u64,
+    stream_count: u64,
+    col_lo: u64,
+    col_hi: u64,
+    initial: bool,
+) -> Stream {
     let rain = sim.config.rain
     let count = if stream_count == 0 { 1u64 } else { stream_count }
     let gap_min = rain.spawn_gap_min
@@ -191,8 +205,9 @@ priv fn sim_new_stream(mut sim: Simulation, lane_idx: u64, initial: bool, stream
     } else {
         -(random_range_u64(mut sim.rng, gap_min, gap_max).to_f64())
     }
-    let lane_f = ((lane_idx.to_f64() + sim.rng.unit() * 0.65) * sim.sim_cols.to_f64()) / count.to_f64()
-    let col = if sim.sim_cols == 0 { 0u64 } else { lane_f.to_u64() % sim.sim_cols }
+    let span = if col_hi > col_lo { col_hi - col_lo } else { 1u64 }
+    let lane_f = ((lane_idx.to_f64() + sim.rng.unit() * 0.65) * span.to_f64()) / count.to_f64()
+    let col = col_lo + (lane_f.to_u64() % span)
     let speed = sample_variation_f64(mut sim.rng, rain.speed_cps, rain.speed_variation, 0.5)
     let length = sample_variation_u64(mut sim.rng, rain.length_cells, rain.length_variation, 2)
     let id = sim.next_stream_id
@@ -210,6 +225,17 @@ priv fn sim_new_stream(mut sim: Simulation, lane_idx: u64, initial: bool, stream
     }
 }
 
+priv fn sim_new_stream(mut sim: Simulation, lane_idx: u64, initial: bool, stream_count: u64) -> Stream {
+    sim_new_stream_in_range(mut sim, lane_idx, stream_count, 0, sim.sim_cols, initial)
+}
+
+priv fn sim_target_streams(sim: Simulation) -> u64 {
+    let requested = (sim.sim_cols.to_f64() * sim.config.rain.density).to_u64()
+    let max_s = if sim.config.rain.max_streams == 0 { sim.sim_cols } else { sim.config.rain.max_streams }
+    let capped = if requested > max_s { max_s } else { requested }
+    if capped == 0 { 1u64 } else { capped }
+}
+
 /// Resizes the simulation grid to `(term_cols, term_rows)` and warms up streams so the
 /// display starts naturally staggered rather than dropping in one synchronized wave.
 pub fn Simulation.resize(mut sim: Simulation, term_cols: u64, term_rows: u64) {
@@ -221,11 +247,7 @@ pub fn Simulation.resize(mut sim: Simulation, term_cols: u64, term_rows: u64) {
     let sc = tc / stride
     sim.sim_cols = if sc == 0 { 1u64 } else { sc }
 
-    let requested = (sim.sim_cols.to_f64() * sim.config.rain.density).to_u64()
-    let max_s = if sim.config.rain.max_streams == 0 { sim.sim_cols } else { sim.config.rain.max_streams }
-    let capped = if requested > max_s { max_s } else { requested }
-    let count = if capped == 0 { 1u64 } else { capped }
-
+    let count = sim_target_streams(sim)
     sim.streams.clear()
     for i in 0..count {
         let st = sim_new_stream(mut sim, i, true, count)
@@ -240,6 +262,53 @@ pub fn Simulation.resize(mut sim: Simulation, term_cols: u64, term_rows: u64) {
     for _tick in 0..90u64 {
         sim.update(0.05)
     }
+}
+
+/// Smoothly adapts an already-running simulation to a new `(term_cols, term_rows)` size:
+/// - Preserves existing in-flight streams that still fit inside the new width.
+/// - Spawns additional streams into newly exposed columns when the window expands.
+/// - Drops out-of-bounds or excess streams when the window shrinks.
+/// Falls back to full warmed `resize` if the simulation has not been initialized yet.
+pub fn Simulation.resize_smooth(mut sim: Simulation, term_cols: u64, term_rows: u64) {
+    if sim.term_cols == 0 || sim.term_rows == 0 || sim.streams.is_empty() {
+        sim.resize(term_cols, term_rows)
+        return
+    }
+    let tc = if term_cols == 0 { 1u64 } else { term_cols }
+    let tr = if term_rows == 0 { 1u64 } else { term_rows }
+    let stride = if sim.charset.col_stride == 0 { 1u64 } else { sim.charset.col_stride }
+    let old_sim_cols = sim.sim_cols
+    let new_sc_raw = tc / stride
+    let new_sim_cols = if new_sc_raw == 0 { 1u64 } else { new_sc_raw }
+
+    sim.term_cols = tc
+    sim.term_rows = tr
+    sim.sim_cols = new_sim_cols
+
+    let target = sim_target_streams(sim)
+
+    // Retain all streams still within the new horizontal bounds (up to target count).
+    let kept: Vec<Stream> = Vec.with_capacity(target)
+    for st in sim.streams {
+        if st.col < new_sim_cols && kept.len() < target {
+            kept.push(st.clone())
+        }
+    }
+    sim.streams = move kept
+
+    // Populate newly expanded space (or refill up to target) with fresh streams pouring in from top.
+    let have = sim.streams.len()
+    if have < target {
+        let add = target - have
+        let col_lo = if new_sim_cols > old_sim_cols { old_sim_cols } else { 0u64 }
+        for i in 0..add {
+            let st = sim_new_stream_in_range(mut sim, i, add, col_lo, new_sim_cols, false)
+            sim.streams.push(move st)
+        }
+    }
+
+    let total_slots = sim.sim_cols * tr
+    sim.slot_index = Vec.filled(total_slots, -1i64)
 }
 
 priv fn reveal_row(mut sim: Simulation, stream_idx: u64, row: i64) {
@@ -287,14 +356,36 @@ priv fn drain_oldest_cell(mut sim: Simulation, stream_idx: u64) {
     sim.streams[stream_idx].cells = move kept
 }
 
+/// Computes the inclusive `(min_dist, max_dist)` distance band behind the stream head where
+/// randomized cleanup operates, or `.None` when the entire trail is preserved (`decay_start >= 1.0`).
+///
+/// - `decay_start = 0.0` begins cleanup immediately behind the head (`min_dist = 1`).
+/// - `decay_span` controls the width of the cleanup zone after `decay_start` (matching ZMatrix's
+///   `Leading` + `SpacePad`), clamped to the trail's maximum distance `length - 1`.
+pub fn decay_distance_bounds(length: u64, decay_start: f64, decay_span: f64) -> Option<(u64, u64)> {
+    if length < 2 { return .None }
+    let start = clamp_f64(decay_start, 0.0, 1.0)
+    if start >= 1.0 { return .None }
+    let span = clamp_f64(decay_span, 0.0, 1.0)
+    let max_valid = length - 1
+    let raw_min = (length.to_f64() * start + 0.5).to_u64()
+    let min_dist = clamp_u64(raw_min, 1, max_valid)
+    let span_cells = (length.to_f64() * span + 0.5).to_u64()
+    let max_dist = clamp_u64(min_dist + span_cells, min_dist, max_valid)
+    .Some((min_dist, max_dist))
+}
+
 priv fn randomized_cleanup(mut sim: Simulation, stream_idx: u64) {
     let strength = clamp_f64(sim.config.trail.randomized_cleanup, 0.0, 1.0)
     let length = sim.streams[stream_idx].length
-    if strength <= 0.0 || length < 3 { return }
+    if strength <= 0.0 { return }
 
-    let max_dist = length - 1
-    let quarter = (length.to_f64() * 0.25 + 0.5).to_u64()
-    let min_dist = clamp_u64(quarter, 2, max_dist)
+    let .Some((min_dist, max_dist)) = decay_distance_bounds(
+        length,
+        sim.config.trail.decay_start,
+        sim.config.trail.decay_span,
+    ) else { return }
+
     let expected = strength * 2.0
     let attempts = expected.to_u64()
     if sim.rng.unit() < (expected - attempts.to_f64()) {
@@ -402,6 +493,8 @@ pub fn Simulation.snapshot_frame(mut sim: Simulation) {
     }
 
     let softness = sim.config.trail.softness
+    let fade_start = sim.config.trail.fade_start
+    let fade_strength = sim.config.trail.fade_strength
     let stride = sim.charset.col_stride
     let char_count = sim.charset.chars.len()
     if char_count == 0 { return }
@@ -421,8 +514,8 @@ pub fn Simulation.snapshot_frame(mut sim: Simulation) {
             let distance = dist_i.to_u64()
             if distance > 0 && !entry.visible_as_trail { continue }
 
-            let edge_fade = if distance > 0 { tail_fade_multiplier(ci, length) } else { 1.0 }
-            let brightness = trail_brightness(distance, length, softness) * edge_fade
+            let brightness = trail_brightness(distance, length, softness)
+            let fade = tail_fade_amount(distance, length, fade_start, fade_strength)
             let g_idx = entry.glyph_idx.to_u64() % char_count
             let glyph = sim.charset.chars[g_idx]
             let row_u = entry.row.to_u64()
@@ -431,6 +524,7 @@ pub fn Simulation.snapshot_frame(mut sim: Simulation) {
                 term_row: row_u,
                 glyph,
                 brightness,
+                fade,
                 distance,
                 is_special: entry.is_special,
             }
@@ -444,8 +538,10 @@ pub fn Simulation.snapshot_frame(mut sim: Simulation) {
             } else {
                 let ei = existing.to_u64()
                 let prev = sim.frame_cells[ei]
+                let cand_vis = candidate.brightness * (1.0 - candidate.fade)
+                let prev_vis = prev.brightness * (1.0 - prev.fade)
                 let wins = (candidate.distance == 0 && prev.distance > 0)
-                    || (candidate.distance > 0 && prev.distance > 0 && candidate.brightness > prev.brightness)
+                    || (candidate.distance > 0 && prev.distance > 0 && cand_vis > prev_vis)
                 if wins {
                     sim.frame_cells[ei] = candidate
                 }

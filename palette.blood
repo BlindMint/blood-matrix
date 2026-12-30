@@ -11,6 +11,7 @@ pub struct ResolvedPalette {
     pub head_rgb: Rgb,
     pub trail_rgb: Rgb,
     pub bg: terminal.Color,
+    pub bg_blend_rgb: Rgb,
     pub ansi_head: u8,
     pub ansi_bright: u8,
     pub ansi_mid: u8,
@@ -107,18 +108,42 @@ pub fn resolve_palette(cfg: PaletteConfig) -> ResolvedPalette {
     let head_rgb = cfg.head_override ?? base_head
     let trail_rgb = cfg.trail_override ?? base_trail
     let use_ansi = (cfg.scheme is ColorScheme.Terminal) && !has_custom
-    let bg = match cfg.background {
-        .Native => terminal.Color.Default,
-        .Solid { color } => terminal.Color.Rgb { r: color.r, g: color.g, b: color.b },
+    let (bg, bg_blend_rgb) = match cfg.background {
+        .Native => (terminal.Color.Default, Rgb { r: 0, g: 0, b: 0 }),
+        .Solid { color } => (terminal.Color.Rgb { r: color.r, g: color.g, b: color.b }, color),
     }
     ResolvedPalette {
         use_ansi,
         head_rgb,
         trail_rgb,
         bg,
+        bg_blend_rgb,
         ansi_head,
         ansi_bright,
         ansi_mid,
+    }
+}
+
+/// Returns a copy of `pal` using a terminal-probed OSC 11 background RGB (`0xRRGGBB`) as the
+/// faux-transparency fade target when `pal.bg` is `Color.Default` (native terminal background).
+pub fn ResolvedPalette.with_ground_rgb(pal: ResolvedPalette, rgb24: u32) -> ResolvedPalette {
+    if !(pal.bg is terminal.Color.Default) {
+        return pal
+    }
+    let ground = Rgb {
+        r: ((rgb24 >> 16) & 0xffu32).to_u8(),
+        g: ((rgb24 >> 8) & 0xffu32).to_u8(),
+        b: (rgb24 & 0xffu32).to_u8(),
+    }
+    ResolvedPalette {
+        use_ansi: pal.use_ansi,
+        head_rgb: pal.head_rgb,
+        trail_rgb: pal.trail_rgb,
+        bg: pal.bg,
+        bg_blend_rgb: ground,
+        ansi_head: pal.ansi_head,
+        ansi_bright: pal.ansi_bright,
+        ansi_mid: pal.ansi_mid,
     }
 }
 
@@ -201,16 +226,19 @@ pub fn ResolvedPalette.clear_style(pal: ResolvedPalette, depth: std.sys.ColorDep
 
 /// Computes the terminal cell style for a visible Matrix glyph.
 ///
-/// - `brightness`: normalized `[0.0, 1.0]` intensity after softness & tail edge fade.
+/// - `brightness`: normalized `[0.0, 1.0]` intensity along the trail body (`--softness`).
 /// - `distance`: rows behind the highlighted head (`0` = lead character).
+/// - `fade`: `[0.0, 1.0]` end-of-stream faux-transparency blend toward the background color.
 pub fn ResolvedPalette.style_for_cell(
     pal: ResolvedPalette,
     brightness: f64,
     distance: u64,
+    fade: f64,
     depth: std.sys.ColorDepth,
 ) -> terminal.Style {
     let bg = resolve_bg_for_depth(pal.bg, depth)
     let is_head = distance == 0
+    let fade_amt = clamp_f64(fade, 0.0, 1.0)
     if pal.use_ansi || (depth is std.sys.ColorDepth.C16) || (depth is std.sys.ColorDepth.Mono) {
         if is_head {
             return terminal.Style {
@@ -219,21 +247,29 @@ pub fn ResolvedPalette.style_for_cell(
                 attr: terminal.ATTR_BOLD,
             }
         }
-        if brightness >= 0.62 {
+        if fade_amt >= 0.35 {
+            return terminal.Style {
+                fg: terminal.Color.Ansi { idx: pal.ansi_mid },
+                bg,
+                attr: terminal.ATTR_DIM,
+            }
+        }
+        let eff_b = brightness * (1.0 - fade_amt * 0.85)
+        if eff_b >= 0.62 {
             return terminal.Style {
                 fg: terminal.Color.Ansi { idx: pal.ansi_bright },
                 bg,
                 attr: terminal.ATTR_BOLD,
             }
         }
-        if brightness >= 0.36 {
+        if eff_b >= 0.36 {
             return terminal.Style {
                 fg: terminal.Color.Ansi { idx: pal.ansi_bright },
                 bg,
                 attr: terminal.ATTR_NONE,
             }
         }
-        if brightness >= 0.16 {
+        if eff_b >= 0.16 {
             return terminal.Style {
                 fg: terminal.Color.Ansi { idx: pal.ansi_mid },
                 bg,
@@ -250,7 +286,8 @@ pub fn ResolvedPalette.style_for_cell(
     // Truecolor (or 256-color quantized) gradient:
     // - Head uses `head_rgb` + bold.
     // - Immediate neck (1-2 cells behind head) gets a subtle bloom toward `head_rgb`.
-    // - Older cells scale smoothly down toward a deep dark floor while preserving hue.
+    // - Older cells scale along `brightness`, then blend toward `bg_blend_rgb` by `fade_amt`
+    //   to produce smooth end-of-stream faux transparency into the background.
     let rgb = if is_head {
         pal.head_rgb
     } else {
@@ -259,7 +296,7 @@ pub fn ResolvedPalette.style_for_cell(
         let base_g = scale_u8(pal.trail_rgb.g, floor_b)
         let base_b = scale_u8(pal.trail_rgb.b, floor_b)
         let neck_mix = if distance == 1 { 0.42 } else if distance == 2 { 0.18 } else { 0.0 }
-        if neck_mix > 0.0 {
+        let lit = if neck_mix > 0.0 {
             Rgb {
                 r: lerp_u8(base_r, pal.head_rgb.r, neck_mix),
                 g: lerp_u8(base_g, pal.head_rgb.g, neck_mix),
@@ -267,6 +304,15 @@ pub fn ResolvedPalette.style_for_cell(
             }
         } else {
             Rgb { r: base_r, g: base_g, b: base_b }
+        }
+        if fade_amt > 0.0 {
+            Rgb {
+                r: lerp_u8(lit.r, pal.bg_blend_rgb.r, fade_amt),
+                g: lerp_u8(lit.g, pal.bg_blend_rgb.g, fade_amt),
+                b: lerp_u8(lit.b, pal.bg_blend_rgb.b, fade_amt),
+            }
+        } else {
+            lit
         }
     }
 
@@ -276,7 +322,7 @@ pub fn ResolvedPalette.style_for_cell(
     }
     let attr = if is_head {
         terminal.ATTR_BOLD
-    } else if brightness < 0.18 {
+    } else if brightness < 0.18 || fade_amt >= 0.45 {
         terminal.ATTR_DIM
     } else {
         terminal.ATTR_NONE

@@ -212,6 +212,13 @@ pub fn run_app(config: MatrixConfig, seed: u64) -> u8
             }
         }
 
+        // Sync simulation bounds whenever runtime dimensions changed (via SIGWINCH or DEC 2048).
+        let cur_cols = rt.cols.to_u64()
+        let cur_rows = rt.rows.to_u64()
+        if app.sim.term_cols != cur_cols || app.sim.term_rows != cur_rows {
+            app.sim.resize_smooth(cur_cols, cur_rows)
+        }
+
         let now = h.now()
         if now >= next_frame_ns || rt.is_dirty() {
             if !app.paused {
@@ -224,7 +231,11 @@ pub fn run_app(config: MatrixConfig, seed: u64) -> u8
             app.sim.snapshot_frame()
 
             let depth = rt.caps.color
-            let pal = app.palette
+            let pal = if rt.ground.rgb is .Some(g_rgb) {
+                app.palette.with_ground_rgb(g_rgb)
+            } else {
+                app.palette
+            }
             rt.paint_with_canvas(
                 now,
                 { mut v => draw_view(mut v) },
@@ -259,11 +270,11 @@ pub fn run_app(config: MatrixConfig, seed: u64) -> u8
 
             for i in 0..events.len() {
                 let ev = events[i]
-                let prev_cols = rt.cols
-                let prev_rows = rt.rows
                 let _ = rt.route_event(ev)
-                if rt.cols != prev_cols || rt.rows != prev_rows {
-                    app.sim.resize(rt.cols.to_u64(), rt.rows.to_u64())
+                let cur_cols = rt.cols.to_u64()
+                let cur_rows = rt.rows.to_u64()
+                if app.sim.term_cols != cur_cols || app.sim.term_rows != cur_rows {
+                    app.sim.resize_smooth(cur_cols, cur_rows)
                 }
                 if handle_event(mut app, ev, ev_now) is LoopAction.Quit {
                     quit = true

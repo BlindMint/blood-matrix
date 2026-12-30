@@ -11,12 +11,12 @@ test "terminal launch defaults to native background and ANSI terminal theme" {
     assert pal.use_ansi
     assert pal.bg is terminal.Color.Default
 
-    let head = pal.style_for_cell(1.0, 0, std.sys.ColorDepth.Truecolor)
+    let head = pal.style_for_cell(1.0, 0, 0.0, std.sys.ColorDepth.Truecolor)
     assert head.bg is terminal.Color.Default
     assert head.fg is terminal.Color.Ansi { idx: terminal.ANSI_BRIGHT_WHITE }
     assert (head.attr.bits & terminal.ATTR_BOLD.bits) != 0
 
-    let dim_tail = pal.style_for_cell(0.10, 18, std.sys.ColorDepth.Truecolor)
+    let dim_tail = pal.style_for_cell(0.10, 18, 0.0, std.sys.ColorDepth.Truecolor)
     assert dim_tail.fg is terminal.Color.Ansi { idx: terminal.ANSI_GREEN }
     assert (dim_tail.attr.bits & terminal.ATTR_DIM.bits) != 0
 }
@@ -31,7 +31,7 @@ test "screensaver defaults to black background and truecolor Matrix green" {
     assert !pal.use_ansi
     assert pal.bg is terminal.Color.Rgb { r: 0, g: 0, b: 0 }
 
-    let head = pal.style_for_cell(1.0, 0, std.sys.ColorDepth.Truecolor)
+    let head = pal.style_for_cell(1.0, 0, 0.0, std.sys.ColorDepth.Truecolor)
     assert head.fg is terminal.Color.Rgb { r: 196, g: 255, b: 204 }
     assert head.bg is terminal.Color.Rgb { r: 0, g: 0, b: 0 }
 }
@@ -118,7 +118,7 @@ test "fixed-grid highlight invariant: revealed cells stay pinned to their row as
     assert sim.streams[0].cells[4].row == 4
 }
 
-test "trail brightness monotonically decreases with distance and tail edge fades" {
+test "trail brightness monotonically decreases and end-of-stream fade blends into background" {
     let b0 = trail_brightness(0, 24, 0.7)
     let b1 = trail_brightness(1, 24, 0.7)
     let b8 = trail_brightness(8, 24, 0.7)
@@ -128,12 +128,141 @@ test "trail brightness monotonically decreases with distance and tail edge fades
     assert b8 < b1
     assert b20 < b8
 
-    let f0 = tail_fade_multiplier(0, 24)
-    let f1 = tail_fade_multiplier(1, 24)
-    let f5 = tail_fade_multiplier(5, 24)
-    assert f0 < f1
-    assert f1 < f5
-    assert f5 == 1.0
+    // Head and cells ahead of fade_start have 0.0 fade; tail ramps smoothly to fade_strength.
+    assert tail_fade_amount(0, 21, 0.5, 0.8) == 0.0
+    assert tail_fade_amount(5, 21, 0.5, 0.8) == 0.0
+    assert tail_fade_amount(10, 21, 0.5, 0.8) == 0.0
+    let f_mid = tail_fade_amount(15, 21, 0.5, 0.8)
+    let f_end = tail_fade_amount(20, 21, 0.5, 0.8)
+    assert f_mid > 0.35 && f_mid < 0.45
+    assert f_end > 0.79 && f_end <= 0.80
+    assert tail_fade_amount(20, 21, 0.5, 0.0) == 0.0
+    assert tail_fade_amount(20, 21, 1.0, 1.0) == 0.0
+
+    // Full fade (1.0) blends foreground RGB completely into the solid background color.
+    let cfg = MatrixConfig.screensaver_default()
+    cfg.palette.background = BackgroundSpec.Solid { color: Rgb { r: 16, g: 32, b: 24 } }
+    let pal = resolve_palette(cfg.palette)
+    let vanished = pal.style_for_cell(0.6, 20, 1.0, std.sys.ColorDepth.Truecolor)
+    assert vanished.fg is terminal.Color.Rgb { r: 16, g: 32, b: 24 }
+    assert vanished.bg is terminal.Color.Rgb { r: 16, g: 32, b: 24 }
+    assert (vanished.attr.bits & terminal.ATTR_DIM.bits) != 0
+
+    // Native terminal background uses probed OSC 11 ground RGB as fade target.
+    let nat_cfg = MatrixConfig.terminal_default()
+    nat_cfg.palette.trail_override = .Some(Rgb { r: 0, g: 200, b: 40 })
+    let nat_pal = resolve_palette(nat_cfg.palette).with_ground_rgb(0x121820u32)
+    let nat_vanished = nat_pal.style_for_cell(0.5, 20, 1.0, std.sys.ColorDepth.Truecolor)
+    assert nat_vanished.fg is terminal.Color.Rgb { r: 18, g: 24, b: 32 }
+    assert nat_vanished.bg is terminal.Color.Default
+
+    // CLI parsing for --fade, --fade-start, --speed-var, --length-var.
+    let parsed = try {
+        cli.parse<CliArgs>(["--fade", "0.9", "--fade-start", "0.6", "--speed-var", "0.7", "--length-var", "0.05"])?
+    } catch { _ => { assert false; return } }
+    let c = try { config_from_cli(parsed)? } catch { _ => { assert false; return } }
+    assert c.trail.fade_strength == 0.9
+    assert c.trail.fade_start == 0.6
+    assert c.rain.speed_variation == 0.7
+    assert c.rain.length_variation == 0.05
+}
+
+test "decay-start and decay-span bounds and CLI flags work as expected" {
+    // 0.0 starts right behind the head (distance = 1); 1.0 disables mid-stream decay.
+    assert decay_distance_bounds(36, 0.0, 1.0) == .Some((1, 35))
+    assert decay_distance_bounds(36, 0.25, 1.0) == .Some((9, 35))
+    assert decay_distance_bounds(36, 0.35, 0.20) == .Some((13, 20))
+    assert decay_distance_bounds(36, 0.50, 0.0) == .Some((18, 18))
+    assert decay_distance_bounds(36, 1.0, 1.0) == .None
+
+    let parsed = try {
+        cli.parse<CliArgs>(["--decay", "0.8", "--decay-start", "0.4", "--decay-span", "0.25"])?
+    } catch { _ => { assert false; return } }
+    let cfg = try { config_from_cli(parsed)? } catch { _ => { assert false; return } }
+    assert cfg.trail.randomized_cleanup == 0.8
+    assert cfg.trail.decay_start == 0.4
+    assert cfg.trail.decay_span == 0.25
+
+    // With decay_start = 1.0, even decay = 1.0 preserves all revealed cells up to stream length.
+    let preserve_cfg = MatrixConfig.screensaver_default()
+    preserve_cfg.rain.length_cells = 10
+    preserve_cfg.rain.length_variation = 0.0
+    preserve_cfg.rain.speed_cps = 10.0
+    preserve_cfg.rain.speed_variation = 0.0
+    preserve_cfg.trail.irregularity = 0.0
+    preserve_cfg.trail.randomized_cleanup = 1.0
+    preserve_cfg.trail.decay_start = 1.0
+    preserve_cfg.trail.glyph_change_ms = 0
+
+    let sim = Simulation.new(preserve_cfg, 99u64)
+    sim.term_cols = 20
+    sim.term_rows = 20
+    sim.sim_cols = 20
+    sim.streams.push(Stream {
+        id: 1,
+        col: 2,
+        row_pos: 0.0,
+        last_row: -1,
+        speed: 10.0,
+        length: 10,
+        cells: Vec.with_capacity(16),
+    })
+    for _step in 0..10u64 {
+        sim.update(0.1)
+    }
+    assert sim.streams[0].cells.len() == 10
+}
+
+test "smooth resize preserves existing streams and populates newly expanded columns" {
+    let cfg = MatrixConfig.screensaver_default()
+    let sim = Simulation.new(cfg, 77u64)
+    sim.resize(40, 20)
+    let before_count = sim.streams.len()
+    let first_id = sim.streams[0].id
+    let first_col = sim.streams[0].col
+
+    // Expand from 40 -> 80 columns (like unsnapping a half-screen terminal to full width).
+    sim.resize_smooth(80, 20)
+    assert sim.term_cols == 80
+    assert sim.sim_cols == 80
+    assert sim.streams.len() > before_count
+    assert sim.streams[0].id == first_id
+    assert sim.streams[0].col == first_col
+
+    // Verify new streams were placed into the newly opened right half (columns 40..80).
+    let right_half_streams: u64 = 0
+    for i in 0..sim.streams.len() {
+        if sim.streams[i].col >= 40 {
+            right_half_streams += 1
+        }
+    }
+    assert right_half_streams > 0
+
+    // After a couple seconds of ticks, visible glyphs appear in the right half too.
+    for _t in 0..60u64 {
+        sim.update(0.05)
+    }
+    sim.snapshot_frame()
+    let right_cells: u64 = 0
+    for i in 0..sim.frame_cells.len() {
+        if sim.frame_cells[i].term_col >= 40 {
+            right_cells += 1
+        }
+    }
+    assert right_cells > 0
+
+    // Shrinking back from 80 -> 30 drops out-of-bounds streams cleanly without trapping.
+    sim.resize_smooth(30, 15)
+    assert sim.term_cols == 30
+    assert sim.term_rows == 15
+    for i in 0..sim.streams.len() {
+        assert sim.streams[i].col < 30
+    }
+    sim.snapshot_frame()
+    for i in 0..sim.frame_cells.len() {
+        assert sim.frame_cells[i].term_col < 30
+        assert sim.frame_cells[i].term_row < 15
+    }
 }
 
 test "screensaver event dismissal respects grace period and exits on key, mouse motion, or focus loss" {

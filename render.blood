@@ -41,7 +41,7 @@ pub fn paint_rain_grid(
         let cell = sim.frame_cells[i]
         if cell.term_row >= h { continue }
         if cell.term_col + stride > w { continue }
-        let st = pal.style_for_cell(cell.brightness, cell.distance, depth)
+        let st = pal.style_for_cell(cell.brightness, cell.distance, cell.fade, depth)
         terminal.put_char(mut g, x0 + cell.term_col, y0 + cell.term_row, cell.glyph, st)
     }
 }
