@@ -1,0 +1,285 @@
+/// Color scheme resolution, hex parsing, and terminal style synthesis for `blood-matrix`.
+///
+/// Supports both terminal-adaptive ANSI rendering (native background + 16-color theme slots)
+/// and rich 24-bit truecolor Matrix ramps with graceful fallback for 256-color and 16-color TTYs.
+namespace blood_matrix
+
+/// Resolved runtime palette used by the renderer for every frame.
+@derive(Copy, std.Eq, std.Show)
+pub struct ResolvedPalette {
+    pub use_ansi: bool,
+    pub head_rgb: Rgb,
+    pub trail_rgb: Rgb,
+    pub bg: terminal.Color,
+    pub ansi_head: u8,
+    pub ansi_bright: u8,
+    pub ansi_mid: u8,
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    let .Some(h) = hex_nibble(hi) else { return .None }
+    let .Some(l) = hex_nibble(lo) else { return .None }
+    .Some((h << 4) | l)
+}
+
+/// Parses `#RRGGBB` or `RRGGBB` into an `Rgb` triple.
+pub fn parse_hex_rgb(raw: str) -> Rgb fails { ConfigError } {
+    let s = raw.trim()
+    let off: u64 = if s.starts_with("#") { 1 } else { 0 }
+    if s.len() != off + 6 {
+        fail ConfigError { message: "expected #RRGGBB hex color, got '$raw'" }
+    }
+    let .Some(r) = hex_byte(s.byte(off), s.byte(off + 1)) else {
+        fail ConfigError { message: "invalid red hex digits in '$raw'" }
+    }
+    let .Some(g) = hex_byte(s.byte(off + 2), s.byte(off + 3)) else {
+        fail ConfigError { message: "invalid green hex digits in '$raw'" }
+    }
+    let .Some(b) = hex_byte(s.byte(off + 4), s.byte(off + 5)) else {
+        fail ConfigError { message: "invalid blue hex digits in '$raw'" }
+    }
+    Rgb { r, g, b }
+}
+
+priv fn scheme_colors(scheme: ColorScheme) -> (Rgb, Rgb, u8, u8, u8) {
+    match scheme {
+        .Terminal => (
+            Rgb { r: 187, g: 255, b: 187 },
+            Rgb { r: 0, g: 168, b: 48 },
+            terminal.ANSI_BRIGHT_WHITE,
+            terminal.ANSI_BRIGHT_GREEN,
+            terminal.ANSI_GREEN,
+        ),
+        .Matrix => (
+            Rgb { r: 196, g: 255, b: 204 },
+            Rgb { r: 0, g: 196, b: 64 },
+            terminal.ANSI_BRIGHT_WHITE,
+            terminal.ANSI_BRIGHT_GREEN,
+            terminal.ANSI_GREEN,
+        ),
+        .Amber => (
+            Rgb { r: 255, g: 244, b: 196 },
+            Rgb { r: 232, g: 146, b: 20 },
+            terminal.ANSI_BRIGHT_WHITE,
+            terminal.ANSI_BRIGHT_YELLOW,
+            terminal.ANSI_YELLOW,
+        ),
+        .Cyan => (
+            Rgb { r: 214, g: 252, b: 255 },
+            Rgb { r: 24, g: 196, b: 224 },
+            terminal.ANSI_BRIGHT_WHITE,
+            terminal.ANSI_BRIGHT_CYAN,
+            terminal.ANSI_CYAN,
+        ),
+        .Crimson => (
+            Rgb { r: 255, g: 212, b: 212 },
+            Rgb { r: 220, g: 36, b: 48 },
+            terminal.ANSI_BRIGHT_WHITE,
+            terminal.ANSI_BRIGHT_RED,
+            terminal.ANSI_RED,
+        ),
+        .Mono => (
+            Rgb { r: 255, g: 255, b: 255 },
+            Rgb { r: 168, g: 176, b: 184 },
+            terminal.ANSI_BRIGHT_WHITE,
+            terminal.ANSI_WHITE,
+            terminal.ANSI_BRIGHT_BLACK,
+        ),
+    }
+}
+
+/// Resolves a `PaletteConfig` into a fast per-frame `ResolvedPalette`.
+pub fn resolve_palette(cfg: PaletteConfig) -> ResolvedPalette {
+    let (base_head, base_trail, ansi_head, ansi_bright, ansi_mid) = scheme_colors(cfg.scheme)
+    let has_custom = cfg.head_override.is_some() || cfg.trail_override.is_some()
+    let head_rgb = cfg.head_override ?? base_head
+    let trail_rgb = cfg.trail_override ?? base_trail
+    let use_ansi = (cfg.scheme is ColorScheme.Terminal) && !has_custom
+    let bg = match cfg.background {
+        .Native => terminal.Color.Default,
+        .Solid { color } => terminal.Color.Rgb { r: color.r, g: color.g, b: color.b },
+    }
+    ResolvedPalette {
+        use_ansi,
+        head_rgb,
+        trail_rgb,
+        bg,
+        ansi_head,
+        ansi_bright,
+        ansi_mid,
+    }
+}
+
+priv fn scale_u8(v: u8, factor: f64) -> u8 {
+    let scaled = v.to_f64() * clamp_f64(factor, 0.0, 1.0)
+    if scaled <= 0.0 {
+        0u8
+    } else if scaled >= 255.0 {
+        255u8
+    } else {
+        (scaled + 0.5).to_u64().to_u8()
+    }
+}
+
+priv fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
+    let tt = clamp_f64(t, 0.0, 1.0)
+    let v = a.to_f64() * (1.0 - tt) + b.to_f64() * tt
+    if v <= 0.0 {
+        0u8
+    } else if v >= 255.0 {
+        255u8
+    } else {
+        (v + 0.5).to_u64().to_u8()
+    }
+}
+
+priv fn cube_step(c: u8) -> u8 {
+    if c < 48 {
+        0u8
+    } else if c < 115 {
+        1u8
+    } else {
+        ((c.to_u64() - 35) / 40).to_u8()
+    }
+}
+
+/// Maps 24-bit RGB to the nearest xterm-256 color index (6x6x6 cube or grayscale ramp).
+pub fn rgb_to_xterm256(c: Rgb) -> u8 {
+    let r = c.r
+    let g = c.g
+    let b = c.b
+    if r == g && g == b {
+        if r < 8 { return 16u8 }
+        if r > 248 { return 231u8 }
+        return (232 + ((r.to_u64() - 8) * 24) / 247).to_u8()
+    }
+    let ri = cube_step(r)
+    let gi = cube_step(g)
+    let bi = cube_step(b)
+    (16u64 + 36u64 * ri.to_u64() + 6u64 * gi.to_u64() + bi.to_u64()).to_u8()
+}
+
+priv fn resolve_bg_for_depth(bg: terminal.Color, depth: std.sys.ColorDepth) -> terminal.Color {
+    match bg {
+        .Default => terminal.Color.Default,
+        .Ansi { idx } => terminal.Color.Ansi { idx },
+        .Palette { idx } => terminal.Color.Palette { idx },
+        .Rgb { r, g, b } => match depth {
+            .Truecolor => terminal.Color.Rgb { r, g, b },
+            .C256 => terminal.Color.Palette { idx: rgb_to_xterm256(Rgb { r, g, b }) },
+            .C16 | .Mono => {
+                if r < 32 && g < 32 && b < 32 {
+                    terminal.Color.Ansi { idx: terminal.ANSI_BLACK }
+                } else {
+                    terminal.Color.Default
+                }
+            },
+        },
+    }
+}
+
+/// Returns the background-fill style used to clear the rain canvas each frame.
+pub fn ResolvedPalette.clear_style(pal: ResolvedPalette, depth: std.sys.ColorDepth) -> terminal.Style {
+    terminal.Style {
+        fg: terminal.Color.Default,
+        bg: resolve_bg_for_depth(pal.bg, depth),
+        attr: terminal.ATTR_NONE,
+    }
+}
+
+/// Computes the terminal cell style for a visible Matrix glyph.
+///
+/// - `brightness`: normalized `[0.0, 1.0]` intensity after softness & tail edge fade.
+/// - `distance`: rows behind the highlighted head (`0` = lead character).
+pub fn ResolvedPalette.style_for_cell(
+    pal: ResolvedPalette,
+    brightness: f64,
+    distance: u64,
+    depth: std.sys.ColorDepth,
+) -> terminal.Style {
+    let bg = resolve_bg_for_depth(pal.bg, depth)
+    let is_head = distance == 0
+    if pal.use_ansi || (depth is std.sys.ColorDepth.C16) || (depth is std.sys.ColorDepth.Mono) {
+        if is_head {
+            return terminal.Style {
+                fg: terminal.Color.Ansi { idx: pal.ansi_head },
+                bg,
+                attr: terminal.ATTR_BOLD,
+            }
+        }
+        if brightness >= 0.62 {
+            return terminal.Style {
+                fg: terminal.Color.Ansi { idx: pal.ansi_bright },
+                bg,
+                attr: terminal.ATTR_BOLD,
+            }
+        }
+        if brightness >= 0.36 {
+            return terminal.Style {
+                fg: terminal.Color.Ansi { idx: pal.ansi_bright },
+                bg,
+                attr: terminal.ATTR_NONE,
+            }
+        }
+        if brightness >= 0.16 {
+            return terminal.Style {
+                fg: terminal.Color.Ansi { idx: pal.ansi_mid },
+                bg,
+                attr: terminal.ATTR_NONE,
+            }
+        }
+        return terminal.Style {
+            fg: terminal.Color.Ansi { idx: pal.ansi_mid },
+            bg,
+            attr: terminal.ATTR_DIM,
+        }
+    }
+
+    // Truecolor (or 256-color quantized) gradient:
+    // - Head uses `head_rgb` + bold.
+    // - Immediate neck (1-2 cells behind head) gets a subtle bloom toward `head_rgb`.
+    // - Older cells scale smoothly down toward a deep dark floor while preserving hue.
+    let rgb = if is_head {
+        pal.head_rgb
+    } else {
+        let floor_b = clamp_f64(0.14 + 0.86 * brightness, 0.08, 1.0)
+        let base_r = scale_u8(pal.trail_rgb.r, floor_b)
+        let base_g = scale_u8(pal.trail_rgb.g, floor_b)
+        let base_b = scale_u8(pal.trail_rgb.b, floor_b)
+        let neck_mix = if distance == 1 { 0.42 } else if distance == 2 { 0.18 } else { 0.0 }
+        if neck_mix > 0.0 {
+            Rgb {
+                r: lerp_u8(base_r, pal.head_rgb.r, neck_mix),
+                g: lerp_u8(base_g, pal.head_rgb.g, neck_mix),
+                b: lerp_u8(base_b, pal.head_rgb.b, neck_mix),
+            }
+        } else {
+            Rgb { r: base_r, g: base_g, b: base_b }
+        }
+    }
+
+    let fg = match depth {
+        .Truecolor => terminal.Color.Rgb { r: rgb.r, g: rgb.g, b: rgb.b },
+        _ => terminal.Color.Palette { idx: rgb_to_xterm256(rgb) },
+    }
+    let attr = if is_head {
+        terminal.ATTR_BOLD
+    } else if brightness < 0.18 {
+        terminal.ATTR_DIM
+    } else {
+        terminal.ATTR_NONE
+    }
+    terminal.Style { fg, bg, attr }
+}

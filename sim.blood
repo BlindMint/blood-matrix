@@ -1,0 +1,455 @@
+/// Pure, terminal-agnostic fixed-grid Matrix rain simulation.
+///
+/// Implements the ZMatrix grid-reveal model:
+/// - Glyphs are pinned to fixed `(col, row)` grid coordinates when revealed.
+/// - Each stream's highlight moves downward at `speed` cells/sec; crossing a row reveals that
+///   row's cell as the bright lead glyph while the previous head immediately becomes trail.
+/// - Trail cells fade smoothly via `trail_brightness` and `tail_fade_multiplier`, may mutate
+///   in place on staggered per-cell timers, and decay via optional `randomized_cleanup`.
+/// - Full-width charsets (such as full-width katakana) automatically use `col_stride = 2` so
+///   2-cell glyphs align cleanly on the terminal grid without clipping or overlap.
+namespace blood_matrix
+
+/// Decoded glyph pool with automatic column stride (`1` for narrow, `2` for full-width glyphs).
+pub struct CharsetTable {
+    pub chars: Vec<std.text.Char>,
+    pub col_stride: u64,
+}
+
+/// Builds a `CharsetTable` from a `CharsetSpec`, inferring `col_stride` (`1` or `2`).
+pub fn CharsetTable.from_spec(spec: CharsetSpec) -> CharsetTable {
+    let raw = spec.glyph_string()
+    let chars: Vec<std.text.Char> = Vec.with_capacity(raw.len())
+    let stride: u64 = 1
+    let at: u64 = 0
+    while at < raw.len() {
+        let dec = std.text.decode_char(raw, at)
+        at += dec.len
+        let sc: u32 = dec.c.to_u64().to_u32()
+        let w = if sc >= 0x20 && sc < 0x7f { 1u64 } else { ui.tokens.scalar_width(sc) }
+        if w == 1 || w == 2 {
+            chars.push(dec.c)
+            if w > stride { stride = w }
+        }
+    }
+    if chars.is_empty() {
+        chars.push(std.text.Char(48u32))
+        chars.push(std.text.Char(49u32))
+    }
+    CharsetTable { chars, col_stride: stride }
+}
+
+/// One revealed glyph pinned to a fixed row in a stream's column.
+@derive(Copy, std.Eq, std.Show)
+pub struct GridCell {
+    pub row: i64,
+    pub glyph_idx: u32,
+    pub visible_as_trail: bool,
+    pub is_special: bool,
+    pub glyph_change_rem_ms: f64,
+}
+
+/// One active vertical Matrix highlight stream.
+pub struct Stream {
+    pub id: u64,
+    pub col: u64,
+    pub row_pos: f64,
+    pub last_row: i64,
+    pub speed: f64,
+    pub length: u64,
+    pub cells: Vec<GridCell>,
+}
+
+/// Flattened visible cell emitted by the simulation for rendering or future effect passes.
+@derive(Copy, std.Eq, std.Show)
+pub struct RenderCell {
+    pub term_col: u64,
+    pub term_row: u64,
+    pub glyph: std.text.Char,
+    pub brightness: f64,
+    pub distance: u64,
+    pub is_special: bool,
+}
+
+/// Computes head-to-tail brightness falloff in `[0.0, 1.0]` without altering hard trail length.
+///
+/// Mirrors ZMatrix's softness curve using `sqrt` + quadratic interpolation (no external math dep).
+pub fn trail_brightness(distance: u64, length: u64, softness: f64) -> f64 {
+    if distance == 0 { return 1.0 }
+    let len_f = if length == 0 { 1.0 } else { length.to_f64() }
+    let normalized = clamp_f64(distance.to_f64() / len_f, 0.0, 1.0)
+    let u = 1.0 - normalized
+    let amount = clamp_f64(softness, 0.0, 1.0)
+    let curve = if amount <= 0.5 {
+        let w = amount * 2.0
+        std.f64.sqrt(u) * (1.0 - w) + u * w
+    } else {
+        let w = (amount - 0.5) * 2.0
+        u * (1.0 - w) + (u * u) * w
+    }
+    0.78 * ((1.0 - amount) + amount * curve)
+}
+
+/// Film-like fade darkening the oldest glyph and the next 2–4 cells at the tail edge.
+pub fn tail_fade_multiplier(index_from_oldest: u64, length: u64) -> f64 {
+    let eff_len = if length == 0 { 1u64 } else { length }
+    let neighbors = clamp_u64((eff_len + 9) / 18, 2, 4)
+    if index_from_oldest > neighbors {
+        1.0
+    } else {
+        0.16 + 0.84 * (index_from_oldest.to_f64() / (neighbors + 1).to_f64())
+    }
+}
+
+priv fn floor_i64(x: f64) -> i64 {
+    let i = x.to_i64()
+    if x < i.to_f64() { i - 1 } else { i }
+}
+
+priv fn sample_variation_f64(mut rng: std.rand.Rng, center: f64, variation: f64, minimum: f64) -> f64 {
+    let base = if center < minimum { minimum } else { center }
+    let spread = clamp_f64(variation, 0.0, 1.0)
+    let delta = (rng.unit() * 2.0 - 1.0) * spread
+    let sampled = base * (1.0 + delta)
+    if sampled < minimum { minimum } else { sampled }
+}
+
+priv fn sample_variation_u64(mut rng: std.rand.Rng, center: u64, variation: f64, minimum: u64) -> u64 {
+    let s = sample_variation_f64(mut rng, center.to_f64(), variation, minimum.to_f64())
+    let rounded = (s + 0.5).to_u64()
+    if rounded < minimum { minimum } else { rounded }
+}
+
+priv fn random_range_u64(mut rng: std.rand.Rng, lo: u64, hi: u64) -> u64 {
+    if hi <= lo { return lo }
+    lo + rng.below(hi - lo + 1)
+}
+
+priv fn random_glyph_delay_ms(mut rng: std.rand.Rng, interval_ms: u64) -> f64 {
+    let base = if interval_ms < 50 { 50.0 } else { interval_ms.to_f64() }
+    base * (0.5 + rng.unit())
+}
+
+/// Complete fixed-grid Matrix simulation state with reusable frame buffers.
+pub struct Simulation {
+    pub config: MatrixConfig,
+    pub charset: CharsetTable,
+    pub rng: std.rand.Rng,
+    pub term_cols: u64,
+    pub term_rows: u64,
+    pub sim_cols: u64,
+    pub next_stream_id: u64,
+    pub streams: Vec<Stream>,
+    pub frame_cells: Vec<RenderCell>,
+    priv slot_index: Vec<i64>,
+}
+
+/// Creates a new simulation with `config` and `seed`, ready for `resize`.
+pub fn Simulation.new(config: MatrixConfig, seed: u64) -> Simulation {
+    let charset = CharsetTable.from_spec(config.charset)
+    Simulation {
+        config: config.clone(),
+        charset,
+        rng: std.rand.seeded(seed),
+        term_cols: 0,
+        term_rows: 0,
+        sim_cols: 0,
+        next_stream_id: 1,
+        streams: Vec.new(),
+        frame_cells: Vec.new(),
+        slot_index: Vec.new(),
+    }
+}
+
+/// Rebuilds the charset and applies updated configuration (hook for future live TUI config).
+pub fn Simulation.apply_config(mut sim: Simulation, config: MatrixConfig, reseed: bool) {
+    let old_stride = sim.charset.col_stride
+    sim.charset = CharsetTable.from_spec(config.charset)
+    sim.config = config.clone()
+    if reseed || sim.charset.col_stride != old_stride {
+        let tc = sim.term_cols
+        let tr = sim.term_rows
+        if tc > 0 && tr > 0 {
+            sim.resize(tc, tr)
+        }
+    }
+}
+
+priv fn sim_random_glyph_idx(mut sim: Simulation) -> u32 {
+    let n = sim.charset.chars.len()
+    if n == 0 { 0u32 } else { sim.rng.below(n).to_u32() }
+}
+
+priv fn sim_new_stream(mut sim: Simulation, lane_idx: u64, initial: bool, stream_count: u64) -> Stream {
+    let rain = sim.config.rain
+    let count = if stream_count == 0 { 1u64 } else { stream_count }
+    let gap_min = rain.spawn_gap_min
+    let gap_max = if rain.spawn_gap_max < gap_min { gap_min } else { rain.spawn_gap_max }
+
+    let row_pos = if initial {
+        sim.rng.unit() * sim.term_rows.to_f64()
+    } else {
+        -(random_range_u64(mut sim.rng, gap_min, gap_max).to_f64())
+    }
+    let lane_f = ((lane_idx.to_f64() + sim.rng.unit() * 0.65) * sim.sim_cols.to_f64()) / count.to_f64()
+    let col = if sim.sim_cols == 0 { 0u64 } else { lane_f.to_u64() % sim.sim_cols }
+    let speed = sample_variation_f64(mut sim.rng, rain.speed_cps, rain.speed_variation, 0.5)
+    let length = sample_variation_u64(mut sim.rng, rain.length_cells, rain.length_variation, 2)
+    let id = sim.next_stream_id
+    sim.next_stream_id += 1
+    let last_row = floor_i64(row_pos)
+
+    Stream {
+        id,
+        col,
+        row_pos,
+        last_row,
+        speed,
+        length,
+        cells: Vec.with_capacity(length + 4),
+    }
+}
+
+/// Resizes the simulation grid to `(term_cols, term_rows)` and warms up streams so the
+/// display starts naturally staggered rather than dropping in one synchronized wave.
+pub fn Simulation.resize(mut sim: Simulation, term_cols: u64, term_rows: u64) {
+    let tc = if term_cols == 0 { 1u64 } else { term_cols }
+    let tr = if term_rows == 0 { 1u64 } else { term_rows }
+    sim.term_cols = tc
+    sim.term_rows = tr
+    let stride = if sim.charset.col_stride == 0 { 1u64 } else { sim.charset.col_stride }
+    let sc = tc / stride
+    sim.sim_cols = if sc == 0 { 1u64 } else { sc }
+
+    let requested = (sim.sim_cols.to_f64() * sim.config.rain.density).to_u64()
+    let max_s = if sim.config.rain.max_streams == 0 { sim.sim_cols } else { sim.config.rain.max_streams }
+    let capped = if requested > max_s { max_s } else { requested }
+    let count = if capped == 0 { 1u64 } else { capped }
+
+    sim.streams.clear()
+    for i in 0..count {
+        let st = sim_new_stream(mut sim, i, true, count)
+        sim.streams.push(move st)
+    }
+
+    let total_slots = sim.sim_cols * tr
+    sim.slot_index = Vec.filled(total_slots, -1i64)
+    sim.frame_cells.clear()
+
+    // Pre-warm streams so initial render already has realistic trails across the screen.
+    for _tick in 0..90u64 {
+        sim.update(0.05)
+    }
+}
+
+priv fn reveal_row(mut sim: Simulation, stream_idx: u64, row: i64) {
+    let irregularity = clamp_f64(sim.config.trail.irregularity, 0.0, 0.95)
+    let glyph_ms = sim.config.trail.glyph_change_ms
+    let rows_i = sim.term_rows.to_i64()
+
+    let glyph = sim_random_glyph_idx(mut sim)
+    let visible_as_trail = sim.rng.unit() >= irregularity
+    let delay_ms = if glyph_ms > 0 { random_glyph_delay_ms(mut sim.rng, glyph_ms) } else { 0.0 }
+    let limit = sim.streams[stream_idx].length.to_i64()
+
+    if row >= 0 && row < rows_i {
+        sim.streams[stream_idx].cells.push(GridCell {
+            row,
+            glyph_idx: glyph,
+            visible_as_trail,
+            is_special: false,
+            glyph_change_rem_ms: delay_ms,
+        })
+    }
+
+    let oldest_row = row - limit + 1
+    let cells_len = sim.streams[stream_idx].cells.len()
+    let drop_count: u64 = 0
+    while drop_count < cells_len && sim.streams[stream_idx].cells[drop_count].row < oldest_row {
+        drop_count += 1
+    }
+    if drop_count > 0 {
+        let kept: Vec<GridCell> = Vec.with_capacity(cells_len - drop_count)
+        for k in drop_count..cells_len {
+            kept.push(sim.streams[stream_idx].cells[k])
+        }
+        sim.streams[stream_idx].cells = move kept
+    }
+}
+
+priv fn drain_oldest_cell(mut sim: Simulation, stream_idx: u64) {
+    let n = sim.streams[stream_idx].cells.len()
+    if n == 0 { return }
+    let kept: Vec<GridCell> = Vec.with_capacity(n - 1)
+    for k in 1..n {
+        kept.push(sim.streams[stream_idx].cells[k])
+    }
+    sim.streams[stream_idx].cells = move kept
+}
+
+priv fn randomized_cleanup(mut sim: Simulation, stream_idx: u64) {
+    let strength = clamp_f64(sim.config.trail.randomized_cleanup, 0.0, 1.0)
+    let length = sim.streams[stream_idx].length
+    if strength <= 0.0 || length < 3 { return }
+
+    let max_dist = length - 1
+    let quarter = (length.to_f64() * 0.25 + 0.5).to_u64()
+    let min_dist = clamp_u64(quarter, 2, max_dist)
+    let expected = strength * 2.0
+    let attempts = expected.to_u64()
+    if sim.rng.unit() < (expected - attempts.to_f64()) {
+        attempts += 1
+    }
+
+    let last_row = sim.streams[stream_idx].last_row
+    for _attempt in 0..attempts {
+        let dist = random_range_u64(mut sim.rng, min_dist, max_dist)
+        let target_row = last_row - dist.to_i64()
+        let n = sim.streams[stream_idx].cells.len()
+        let found: i64 = -1
+        for k in 0..n {
+            if sim.streams[stream_idx].cells[k].row == target_row && !sim.streams[stream_idx].cells[k].is_special {
+                found = k.to_i64()
+                break
+            }
+        }
+        if found >= 0 {
+            let fi = found.to_u64()
+            let kept: Vec<GridCell> = Vec.with_capacity(n - 1)
+            for k in 0..n {
+                if k != fi { kept.push(sim.streams[stream_idx].cells[k]) }
+            }
+            sim.streams[stream_idx].cells = move kept
+        }
+    }
+}
+
+/// Advances all streams by `dt_secs` seconds (clamped to `0.10s` to handle suspend/resume cleanly).
+pub fn Simulation.update(mut sim: Simulation, dt_secs: f64) {
+    if sim.term_cols == 0 || sim.term_rows == 0 { return }
+    let dt = clamp_f64(dt_secs, 0.0, 0.10)
+    if dt <= 0.0 { return }
+
+    let rows_i = sim.term_rows.to_i64()
+    let glyph_ms = sim.config.trail.glyph_change_ms
+    let interval_ms = if glyph_ms > 0 { clamp_u64(glyph_ms, 50, 10000) } else { 0u64 }
+    let delta_ms = dt * 1000.0
+    let count = sim.streams.len()
+
+    for i in 0..count {
+        sim.streams[i].row_pos = sim.streams[i].row_pos + sim.streams[i].speed * dt
+        let next_row = floor_i64(sim.streams[i].row_pos)
+
+        while sim.streams[i].last_row < next_row {
+            let new_row = sim.streams[i].last_row + 1
+            sim.streams[i].last_row = new_row
+            if new_row < rows_i {
+                reveal_row(mut sim, i, new_row)
+            } else if !sim.streams[i].cells.is_empty() {
+                drain_oldest_cell(mut sim, i)
+            }
+            randomized_cleanup(mut sim, i)
+        }
+
+        if next_row >= rows_i && sim.streams[i].cells.is_empty() {
+            let replacement = sim_new_stream(mut sim, i, false, count)
+            sim.streams[i] = move replacement
+        } else if interval_ms > 0 {
+            let head_row = sim.streams[i].last_row
+            let cn = sim.streams[i].cells.len()
+            for k in 0..cn {
+                let c = sim.streams[i].cells[k]
+                if c.row != head_row && !c.is_special && c.visible_as_trail {
+                    let rem = c.glyph_change_rem_ms - delta_ms
+                    if rem <= 0.0 {
+                        let new_glyph = sim_random_glyph_idx(mut sim)
+                        let next_rem = random_glyph_delay_ms(mut sim.rng, interval_ms)
+                        sim.streams[i].cells[k] = GridCell {
+                            row: c.row,
+                            glyph_idx: new_glyph,
+                            visible_as_trail: c.visible_as_trail,
+                            is_special: c.is_special,
+                            glyph_change_rem_ms: next_rem,
+                        }
+                    } else {
+                        sim.streams[i].cells[k] = GridCell {
+                            row: c.row,
+                            glyph_idx: c.glyph_idx,
+                            visible_as_trail: c.visible_as_trail,
+                            is_special: c.is_special,
+                            glyph_change_rem_ms: rem,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Resolves all visible cells for the current tick into `sim.frame_cells`.
+///
+/// When multiple streams touch the same `(col, row)`, the highlighted head or higher-brightness
+/// cell takes precedence cleanly without allocations on warm frames.
+pub fn Simulation.snapshot_frame(mut sim: Simulation) {
+    sim.frame_cells.clear()
+    let total_slots = sim.sim_cols * sim.term_rows
+    if sim.slot_index.len() != total_slots {
+        sim.slot_index = Vec.filled(total_slots, -1i64)
+    } else {
+        for s in 0..total_slots {
+            sim.slot_index[s] = -1i64
+        }
+    }
+
+    let softness = sim.config.trail.softness
+    let stride = sim.charset.col_stride
+    let char_count = sim.charset.chars.len()
+    if char_count == 0 { return }
+
+    let n_streams = sim.streams.len()
+    for si in 0..n_streams {
+        let col = sim.streams[si].col
+        if col >= sim.sim_cols { continue }
+        let last_row = sim.streams[si].last_row
+        let length = sim.streams[si].length
+        let cn = sim.streams[si].cells.len()
+        for ci in 0..cn {
+            let entry = sim.streams[si].cells[ci]
+            if entry.row < 0 || entry.row.to_u64() >= sim.term_rows { continue }
+            let dist_i = last_row - entry.row
+            if dist_i < 0 { continue }
+            let distance = dist_i.to_u64()
+            if distance > 0 && !entry.visible_as_trail { continue }
+
+            let edge_fade = if distance > 0 { tail_fade_multiplier(ci, length) } else { 1.0 }
+            let brightness = trail_brightness(distance, length, softness) * edge_fade
+            let g_idx = entry.glyph_idx.to_u64() % char_count
+            let glyph = sim.charset.chars[g_idx]
+            let row_u = entry.row.to_u64()
+            let candidate = RenderCell {
+                term_col: col * stride,
+                term_row: row_u,
+                glyph,
+                brightness,
+                distance,
+                is_special: entry.is_special,
+            }
+
+            let slot = row_u * sim.sim_cols + col
+            let existing = sim.slot_index[slot]
+            if existing < 0 {
+                let idx = sim.frame_cells.len().to_i64()
+                sim.frame_cells.push(candidate)
+                sim.slot_index[slot] = idx
+            } else {
+                let ei = existing.to_u64()
+                let prev = sim.frame_cells[ei]
+                let wins = (candidate.distance == 0 && prev.distance > 0)
+                    || (candidate.distance > 0 && prev.distance > 0 && candidate.brightness > prev.brightness)
+                if wins {
+                    sim.frame_cells[ei] = candidate
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,278 @@
+/// Interactive terminal and screensaver event loop for `blood-matrix`.
+///
+/// Built on `tui.Runtime` + `terminal.Host` so resize (`SIGWINCH` + DEC 2048),
+/// focus tracking (DEC 1004), any-event mouse tracking (DEC 1003), Kitty keyboard decoding,
+/// synchronized output (DEC 2026), and raw-mode crash restoration work out of the box.
+namespace blood_matrix
+
+/// Runtime state owned by the main animation loop.
+pub struct AppState {
+    pub config: MatrixConfig,
+    pub palette: ResolvedPalette,
+    pub sim: Simulation,
+    pub paused: bool,
+    pub started_ns: u64,
+    pub seed_counter: u64,
+    pub first_mouse_seen: bool,
+    pub last_mouse_col: u32,
+    pub last_mouse_row: u32,
+}
+
+/// Decision returned by event handlers.
+@derive(Copy, std.Eq, std.Show)
+pub enum LoopAction {
+    Continue,
+    Quit,
+}
+
+/// Creates a fresh `AppState` for `config` and `seed`.
+pub fn AppState.new(config: MatrixConfig, seed: u64, started_ns: u64) -> AppState {
+    let palette = resolve_palette(config.palette)
+    let sim = Simulation.new(config, seed)
+    AppState {
+        config: config.clone(),
+        palette,
+        sim,
+        paused: false,
+        started_ns,
+        seed_counter: seed,
+        first_mouse_seen: false,
+        last_mouse_col: 0,
+        last_mouse_row: 0,
+    }
+}
+
+priv fn is_ctrl_c(ev: terminal.Event) -> bool {
+    if ev is terminal.Event.Key { code, mods, kind, key, us_key } {
+        if kind == terminal.KEY_RELEASE { return false }
+        let m = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+        if m == terminal.MOD_CTRL {
+            if code == 99 || code == 67 || code == 3 { return true }
+            if key != 0 && (key == 99 || key == 67) { return true }
+            let non_ascii = key > 127 || (key == 0 && code > 127)
+            if non_ascii && us_key is .Some(u) && (u == 99 || u == 67) { return true }
+        }
+        return code == 3 && m == 0
+    }
+    false
+}
+
+/// Pure event-handling step shared by live runs and deterministic unit tests.
+pub fn handle_event(mut app: AppState, ev: terminal.Event, now_ns: u64) -> LoopAction {
+    if is_ctrl_c(ev) {
+        return LoopAction.Quit
+    }
+
+    if app.config.screensaver.enabled {
+        let elapsed_ns = if now_ns >= app.started_ns { now_ns - app.started_ns } else { 0u64 }
+        let grace_ns = app.config.screensaver.grace_ms * 1_000_000u64
+
+        match ev {
+            terminal.Event.Key { code: _, mods: _, kind, key: _, us_key: _ } => {
+                if kind == terminal.KEY_RELEASE { return LoopAction.Continue }
+                if elapsed_ns >= grace_ns { return LoopAction.Quit }
+                return LoopAction.Continue
+            },
+            terminal.Event.Mouse { kind, button: _, col, row, mods: _, sub_x: _, sub_y: _ } => {
+                if kind == terminal.MOUSE_PRESS
+                    || kind == terminal.MOUSE_SCROLL_UP
+                    || kind == terminal.MOUSE_SCROLL_DOWN
+                    || kind == terminal.MOUSE_SCROLL_LEFT
+                    || kind == terminal.MOUSE_SCROLL_RIGHT
+                {
+                    if elapsed_ns >= grace_ns { return LoopAction.Quit }
+                    return LoopAction.Continue
+                }
+                if (kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_DRAG) && app.config.screensaver.dismiss_on_mouse_move {
+                    if elapsed_ns < grace_ns {
+                        app.first_mouse_seen = true
+                        app.last_mouse_col = col
+                        app.last_mouse_row = row
+                        return LoopAction.Continue
+                    }
+                    if !app.first_mouse_seen {
+                        app.first_mouse_seen = true
+                        app.last_mouse_col = col
+                        app.last_mouse_row = row
+                        return LoopAction.Quit
+                    }
+                    if col != app.last_mouse_col || row != app.last_mouse_row {
+                        app.last_mouse_col = col
+                        app.last_mouse_row = row
+                        return LoopAction.Quit
+                    }
+                }
+                return LoopAction.Continue
+            },
+            terminal.Event.Focus { gained } => {
+                if !gained && elapsed_ns >= grace_ns {
+                    return LoopAction.Quit
+                }
+                return LoopAction.Continue
+            },
+            _ => return LoopAction.Continue,
+        }
+    }
+
+    // Interactive terminal mode.
+    match ev {
+        terminal.Event.Key { code, mods, kind, key: _, us_key: _ } => {
+            if kind == terminal.KEY_RELEASE { return LoopAction.Continue }
+            let has_mod = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
+            if !has_mod {
+                if code == terminal.KEY_ESCAPE || ev.types('q') || ev.types('Q') {
+                    return LoopAction.Quit
+                }
+                if code == 32u32 {
+                    app.paused = !app.paused
+                    return LoopAction.Continue
+                }
+                if ev.types('r') || ev.types('R') {
+                    app.seed_counter = std.rand.splitmix_mix(app.seed_counter.wrapping_add(1u64))
+                    app.sim.rng = std.rand.seeded(app.seed_counter)
+                    let tc = app.sim.term_cols
+                    let tr = app.sim.term_rows
+                    if tc > 0 && tr > 0 {
+                        app.sim.resize(tc, tr)
+                    }
+                    return LoopAction.Continue
+                }
+            }
+            LoopAction.Continue
+        },
+        _ => LoopAction.Continue,
+    }
+}
+
+priv fn add_ns_clamped(base: u64, delta: u64) -> u64 {
+    if base > std.u64.MAX - delta { std.u64.MAX } else { base + delta }
+}
+
+priv fn min_nonzero_deadline(a: u64, b: u64) -> u64 {
+    if a == 0 { b } else if b == 0 { a } else if a < b { a } else { b }
+}
+
+/// Runs the live terminal Matrix rain loop until exit or TTY closure.
+pub fn run_app(config: MatrixConfig, seed: u64) -> u8
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env }
+{
+    let run_cfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: config.screensaver.enabled,
+        kitty: true,
+        probes: true,
+        title: if config.screensaver.enabled { "blood-matrix screensaver" } else { "blood-matrix" },
+    }
+    let h = tui.open_host(run_cfg)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        return 1u8
+    }
+
+    let ws = h.size()
+    let init_cols: u16 = if ws.ws_col > 0 { ws.ws_col } else { 80u16 }
+    let init_rows: u16 = if ws.ws_row > 0 { ws.ws_row } else { 24u16 }
+
+    let rt = tui.Runtime.new<AppMsg>(
+        init_cols,
+        init_rows,
+        ui.tokens.Theme.Dark,
+        terminal.caps_from_env(),
+        run_cfg,
+    )
+    if config.palette.background is BackgroundSpec.Native {
+        rt.set_ground_follow(true)
+    }
+    if ws.ws_col > 0 && ws.ws_row > 0 {
+        rt.note_host_size(ws)
+    }
+
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+
+    let started = h.now()
+    let app = AppState.new(config, seed, started)
+    app.sim.resize(rt.cols.to_u64(), rt.rows.to_u64())
+
+    let fps = clamp_u64(app.config.fps, 1, 120)
+    let frame_ns: u64 = 1_000_000_000u64 / fps
+    let last_tick_ns = started
+    let next_frame_ns = started
+
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = Vec.with_capacity(64)
+    let quit = false
+    let status: i32 = 0
+
+    while !quit && h.is_tty() {
+        if rt.modes.want != 0 {
+            if !h.apply(mut rt.modes) {
+                status = 1
+                break
+            }
+        }
+
+        let now = h.now()
+        if now >= next_frame_ns || rt.is_dirty() {
+            if !app.paused {
+                let dt_ns = if now >= last_tick_ns { now - last_tick_ns } else { 0u64 }
+                let dt_secs = dt_ns.to_f64() / 1_000_000_000.0
+                app.sim.update(dt_secs)
+            }
+            last_tick_ns = now
+            next_frame_ns = add_ns_clamped(now, frame_ns)
+            app.sim.snapshot_frame()
+
+            let depth = rt.caps.color
+            let pal = app.palette
+            rt.paint_with_canvas(
+                now,
+                { mut v => draw_view(mut v) },
+                { d, l, mut g =>
+                    tui.paint_each_canvas(d, l, mut g) { _slot, area, mut g =>
+                        paint_rain_grid(app.sim, pal, depth, area, mut g)
+                    }
+                },
+            )
+            let _ = rt.commit()
+            if !rt.flush(mut h) {
+                status = 1
+                break
+            }
+        }
+
+        let wait_dl = min_nonzero_deadline(next_frame_ns, rt.keys.wait_deadline(0u64))
+        rt.compact_rx()
+        let ready = rt.poll_host(mut h, wake, wait_dl, mut scratch)
+        if ready < 0 {
+            status = 1
+            break
+        }
+
+        let input_ready = (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0
+        let dl_due = !input_ready && rt.keys.deadline != 0 && (ready == 0 || h.now() >= rt.keys.deadline)
+        if input_ready || dl_due {
+            let ev_now = h.now()
+            events.clear()
+            rt.step_bytes(b"", ev_now, mut events)
+            h.sync_input_deadline(rt.keys.deadline)
+
+            for i in 0..events.len() {
+                let ev = events[i]
+                let prev_cols = rt.cols
+                let prev_rows = rt.rows
+                let _ = rt.route_event(ev)
+                if rt.cols != prev_cols || rt.rows != prev_rows {
+                    app.sim.resize(rt.cols.to_u64(), rt.rows.to_u64())
+                }
+                if handle_event(mut app, ev, ev_now) is LoopAction.Quit {
+                    quit = true
+                    break
+                }
+            }
+        }
+    }
+
+    let hc = terminal.Host.close(move h)
+    if hc != 0 || status != 0 { 1u8 } else { 0u8 }
+}

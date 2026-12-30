@@ -1,0 +1,47 @@
+/// Terminal canvas rendering for `blood-matrix`.
+///
+/// Declares a full-screen `tui.Canvas` inside `tui.View<AppMsg>` and paints simulation cells
+/// directly onto `terminal.Grid`. Keeping rendering inside `tui.View` lets future versions
+/// float a `tui.Overlay` config TUI directly on top of the live animated rain.
+namespace blood_matrix
+
+/// Message enum for the TUI layer (v1 is pure canvas; future config TUI adds dialog messages here).
+@derive(Copy, std.Eq, std.Show)
+pub enum AppMsg {
+    Noop,
+}
+
+/// Declares the root full-screen canvas view.
+pub fn draw_view(mut v: tui.View<AppMsg>) {
+    v.canvas("rain", tui.CanvasOptions {
+        width: tui.Sizing.Fill,
+        height: tui.Sizing.Fill,
+    })
+}
+
+/// Paints the current `sim.frame_cells` into `area` on `g` using `pal` and `depth`.
+pub fn paint_rain_grid(
+    sim: Simulation,
+    pal: ResolvedPalette,
+    depth: std.sys.ColorDepth,
+    area: ui.tokens.Area,
+    mut g: terminal.Grid,
+) {
+    let clear_st = pal.clear_style(depth)
+    terminal.clear_rect(mut g, area, clear_st)
+
+    let x0 = area.x.to_u64()
+    let y0 = area.y.to_u64()
+    let w = area.w.to_u64()
+    let h = area.h.to_u64()
+    let stride = if sim.charset.col_stride == 0 { 1u64 } else { sim.charset.col_stride }
+
+    let n = sim.frame_cells.len()
+    for i in 0..n {
+        let cell = sim.frame_cells[i]
+        if cell.term_row >= h { continue }
+        if cell.term_col + stride > w { continue }
+        let st = pal.style_for_cell(cell.brightness, cell.distance, depth)
+        terminal.put_char(mut g, x0 + cell.term_col, y0 + cell.term_row, cell.glyph, st)
+    }
+}

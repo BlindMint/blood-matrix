@@ -1,0 +1,353 @@
+/// Configuration model, charset presets, and CLI option resolution for `blood-matrix`.
+///
+/// The configuration structs are intentionally decoupled from CLI parsing so a future
+/// TOML config loader/saver and interactive TUI config overlay can edit the same state.
+namespace blood_matrix
+
+/// Default half-width katakana, digits, and classic Matrix glyphs (1 cell wide).
+pub const CHARSET_KATAKANA: str = "ｦｧｨｩｪｫｬｭｮｯｰｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ0123456789:･.=*+-<>"
+
+/// Full-width katakana and full-width digits/symbols (2 cells wide; rendered on 2-cell stride).
+pub const CHARSET_FULLWIDTH: str = "ァアィイゥウェエォオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン０１２３４５６７８９：・＝＊＋－＜＞"
+
+/// Lowercase ASCII alphanumerics tailored for the Matrix Code NFI typeface.
+pub const CHARSET_NFI: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+/// Printable ASCII characters for universal terminal font compatibility.
+pub const CHARSET_ASCII: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@#$%&*+-=<>:?/|"
+
+/// Minimal binary stream charset.
+pub const CHARSET_BINARY: str = "01"
+
+/// Built-in color schemes.
+@derive(Copy, std.Eq, std.Show)
+pub enum ColorScheme {
+    /// Adapts to the active terminal/Omarchy theme using ANSI 16-color slots + native background.
+    Terminal,
+    /// Classic Matrix green truecolor ramp on a dark/black background.
+    Matrix,
+    /// Warm amber monochrome CRT ramp.
+    Amber,
+    /// Cool cyan/ice ramp.
+    Cyan,
+    /// Deep crimson/red ramp.
+    Crimson,
+    /// Neutral silver/white monochrome ramp.
+    Mono,
+}
+
+/// 24-bit sRGB color triple.
+@derive(Copy, std.Eq, std.Show)
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// Background rendering policy for the rain canvas.
+@derive(Copy, std.Eq, std.Show)
+pub enum BackgroundSpec {
+    /// Inherit the terminal's native background color (supports transparency and terminal themes).
+    Native,
+    /// Fill every canvas cell with an explicit 24-bit RGB background color.
+    Solid { color: Rgb },
+}
+
+/// Named or custom glyph pool selection.
+@derive(std.Eq, std.Show)
+pub enum CharsetSpec {
+    Katakana,
+    Fullwidth,
+    Nfi,
+    Ascii,
+    Binary,
+    Custom { glyphs: str },
+}
+
+/// Stream density, speed, length, and respawn timing parameters (modeled after ZMatrix).
+@derive(Copy, std.Eq, std.Show)
+pub struct RainConfig {
+    pub density: f64 = 0.85,
+    pub max_streams: u64 = 420,
+    pub length_cells: u64 = 36,
+    pub length_variation: f64 = 0.45,
+    pub speed_cps: f64 = 12.0,
+    pub speed_variation: f64 = 0.45,
+    pub spawn_gap_min: u64 = 3,
+    pub spawn_gap_max: u64 = 18,
+}
+
+/// Trail visual falloff, decay, and per-cell glyph mutation parameters.
+@derive(Copy, std.Eq, std.Show)
+pub struct TrailConfig {
+    pub softness: f64 = 0.70,
+    pub irregularity: f64 = 0.06,
+    pub randomized_cleanup: f64 = 0.30,
+    pub glyph_change_ms: u64 = 700,
+}
+
+/// Color scheme, background policy, and optional custom RGB overrides.
+@derive(Copy, std.Eq, std.Show)
+pub struct PaletteConfig {
+    pub scheme: ColorScheme = ColorScheme.Terminal,
+    pub background: BackgroundSpec = BackgroundSpec.Native,
+    pub head_override: Option<Rgb> = .None,
+    pub trail_override: Option<Rgb> = .None,
+}
+
+/// Screensaver lifecycle options.
+@derive(Copy, std.Eq, std.Show)
+pub struct ScreensaverConfig {
+    pub enabled: bool = false,
+    pub grace_ms: u64 = 350,
+    pub dismiss_on_mouse_move: bool = true,
+}
+
+/// Top-level runtime configuration for `blood-matrix`.
+@derive(std.Eq, std.Show)
+pub struct MatrixConfig {
+    pub fps: u64 = 30,
+    pub seed: Option<u64> = .None,
+    pub charset: CharsetSpec = CharsetSpec.Katakana,
+    pub rain: RainConfig = RainConfig {},
+    pub trail: TrailConfig = TrailConfig {},
+    pub palette: PaletteConfig = PaletteConfig {},
+    pub screensaver: ScreensaverConfig = ScreensaverConfig {},
+}
+
+/// Configuration validation/parsing error.
+@derive(std.Eq, std.Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+/// Continuous fixed-grid Matrix rain for terminals and Omarchy screensaver.
+@derive(cli.Command)
+pub struct CliArgs {
+    @cli.Command(short: "S", long: "screensaver", help: "Screensaver mode: dark black background, Matrix green defaults, exit on any key/mouse/focus loss")
+    pub screensaver: bool,
+
+    @cli.Command(short: "s", long: "scheme", last_wins: true, value_name: "NAME", help: "Color scheme: terminal, matrix, amber, cyan, crimson, mono")
+    pub scheme: Option<str>,
+
+    @cli.Command(short: "b", long: "bg", last_wins: true, value_name: "COLOR", help: "Background: default/transparent, black, or #RRGGBB")
+    pub bg: Option<str>,
+
+    @cli.Command(long: "head", last_wins: true, value_name: "HEX", help: "Custom lead glyph truecolor (#RRGGBB)")
+    pub head: Option<str>,
+
+    @cli.Command(long: "trail", last_wins: true, value_name: "HEX", help: "Custom trail glyph truecolor (#RRGGBB)")
+    pub trail: Option<str>,
+
+    @cli.Command(short: "c", long: "charset", last_wins: true, value_name: "SPEC", help: "Glyph pool: katakana, fullwidth, nfi, ascii, binary, or a custom character string")
+    pub charset: Option<str>,
+
+    @cli.Command(short: "f", long: "fps", last_wins: true, value_name: "N", help: "Target frames per second (1..=120, default: 30)")
+    pub fps: Option<u64>,
+
+    @cli.Command(long: "speed", last_wins: true, value_name: "CPS", help: "Typical highlight speed in cells per second (default: 12.0)")
+    pub speed: Option<f64>,
+
+    @cli.Command(short: "d", long: "density", last_wins: true, value_name: "RATIO", help: "Stream density as a ratio of columns (0.05..=2.0, default: 0.85)")
+    pub density: Option<f64>,
+
+    @cli.Command(short: "l", long: "length", last_wins: true, value_name: "CELLS", help: "Typical trail length in cells (default: 36)")
+    pub length: Option<u64>,
+
+    @cli.Command(long: "softness", last_wins: true, value_name: "0..1", help: "Trail brightness falloff softness (0.0..=1.0, default: 0.70)")
+    pub softness: Option<f64>,
+
+    @cli.Command(long: "decay", last_wins: true, value_name: "0..1", help: "Randomized older-cell trail decay strength (0.0..=1.0, default: 0.30)")
+    pub decay: Option<f64>,
+
+    @cli.Command(long: "gaps", last_wins: true, value_name: "0..1", help: "Stream gap irregularity fraction (0.0..=0.9, default: 0.06)")
+    pub gaps: Option<f64>,
+
+    @cli.Command(long: "glyph-change-ms", last_wins: true, value_name: "MS", help: "Average per-cell glyph mutation interval in ms (0 disables, default: 700)")
+    pub glyph_change_ms: Option<u64>,
+
+    @cli.Command(long: "seed", last_wins: true, value_name: "N", help: "Deterministic PRNG seed")
+    pub seed: Option<u64>,
+
+    @cli.Command(long: "no-mouse-dismiss", help: "In screensaver mode, ignore mouse movement (still exits on click/key/focus loss)")
+    pub no_mouse_dismiss: bool,
+}
+
+/// Clamps an `f64` value into `[lo, hi]`.
+pub fn clamp_f64(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo { lo } else if value > hi { hi } else { value }
+}
+
+/// Clamps a `u64` value into `[lo, hi]`.
+pub fn clamp_u64(value: u64, lo: u64, hi: u64) -> u64 {
+    if value < lo { lo } else if value > hi { hi } else { value }
+}
+
+/// Resolves a `CharsetSpec` to its raw glyph string.
+pub fn CharsetSpec.glyph_string(spec: CharsetSpec) -> str {
+    match spec {
+        .Katakana => CHARSET_KATAKANA,
+        .Fullwidth => CHARSET_FULLWIDTH,
+        .Nfi => CHARSET_NFI,
+        .Ascii => CHARSET_ASCII,
+        .Binary => CHARSET_BINARY,
+        .Custom { glyphs } => if glyphs.is_empty() { CHARSET_KATAKANA } else { glyphs.clone() },
+    }
+}
+
+/// Parses a named color scheme (case-insensitive).
+pub fn parse_scheme(raw: str) -> ColorScheme fails { ConfigError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "terminal" | "ansi" | "theme" => ColorScheme.Terminal,
+        "matrix" | "green" | "classic" => ColorScheme.Matrix,
+        "amber" | "gold" => ColorScheme.Amber,
+        "cyan" | "ice" | "blue" => ColorScheme.Cyan,
+        "crimson" | "red" => ColorScheme.Crimson,
+        "mono" | "monochrome" | "white" => ColorScheme.Mono,
+        _ => fail ConfigError {
+            message: "unknown scheme '$raw'; expected one of: terminal, matrix, amber, cyan, crimson, mono",
+        },
+    }
+}
+
+/// Parses a named charset preset or treats any unrecognized non-empty value as a custom glyph pool.
+pub fn parse_charset(raw: str) -> CharsetSpec fails { ConfigError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail ConfigError { message: "charset cannot be empty" }
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    match lower {
+        "katakana" | "halfwidth" | "half-width" => CharsetSpec.Katakana,
+        "fullwidth" | "full-width" | "katakana-full" => CharsetSpec.Fullwidth,
+        "nfi" | "matrix-nfi" => CharsetSpec.Nfi,
+        "ascii" => CharsetSpec.Ascii,
+        "binary" | "bin" => CharsetSpec.Binary,
+        _ => CharsetSpec.Custom { glyphs: raw.clone() },
+    }
+}
+
+/// Parses a background setting: `default`/`transparent`/`native`, `black`, or `#RRGGBB`.
+pub fn parse_background(raw: str) -> BackgroundSpec fails { ConfigError } {
+    let trimmed = raw.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    match lower {
+        "default" | "transparent" | "native" | "terminal" | "none" => BackgroundSpec.Native,
+        "black" | "dark" => BackgroundSpec.Solid { color: Rgb { r: 0, g: 0, b: 0 } },
+        _ => {
+            let color = parse_hex_rgb(trimmed)?
+            BackgroundSpec.Solid { color }
+        },
+    }
+}
+
+/// Returns the default `MatrixConfig` for interactive terminal launch (native bg + ANSI theme colors).
+pub fn MatrixConfig.terminal_default() -> MatrixConfig {
+    MatrixConfig {}
+}
+
+/// Returns the default `MatrixConfig` for screensaver launch (black bg + truecolor Matrix green).
+pub fn MatrixConfig.screensaver_default() -> MatrixConfig {
+    MatrixConfig {
+        palette: PaletteConfig {
+            scheme: ColorScheme.Matrix,
+            background: BackgroundSpec.Solid { color: Rgb { r: 0, g: 0, b: 0 } },
+            head_override: .None,
+            trail_override: .None,
+        },
+        screensaver: ScreensaverConfig {
+            enabled: true,
+            grace_ms: 350,
+            dismiss_on_mouse_move: true,
+        },
+    }
+}
+
+/// Builds a validated `MatrixConfig` from parsed CLI arguments.
+pub fn config_from_cli(args: CliArgs) -> MatrixConfig fails { ConfigError } {
+    let cfg = if args.screensaver {
+        MatrixConfig.screensaver_default()
+    } else {
+        MatrixConfig.terminal_default()
+    }
+
+    if args.no_mouse_dismiss {
+        cfg.screensaver.dismiss_on_mouse_move = false
+    }
+
+    if args.scheme is .Some(scheme_str) {
+        let parsed = parse_scheme(scheme_str)?
+        cfg.palette.scheme = parsed
+        // Selecting a non-terminal color scheme implies a dark backdrop by default
+        // unless the user overrides it with `--bg default`.
+        if !(parsed is ColorScheme.Terminal) {
+            cfg.palette.background = BackgroundSpec.Solid { color: Rgb { r: 0, g: 0, b: 0 } }
+        } else if !args.screensaver {
+            cfg.palette.background = BackgroundSpec.Native
+        }
+    }
+
+    if args.bg is .Some(bg_str) {
+        cfg.palette.background = parse_background(bg_str)?
+    }
+
+    if args.head is .Some(head_str) {
+        cfg.palette.head_override = .Some(parse_hex_rgb(head_str)?)
+    }
+
+    if args.trail is .Some(trail_str) {
+        cfg.palette.trail_override = .Some(parse_hex_rgb(trail_str)?)
+    }
+
+    if args.charset is .Some(cs_str) {
+        cfg.charset = parse_charset(cs_str)?
+    }
+
+    if args.fps is .Some(fps_val) {
+        if fps_val == 0 || fps_val > 120 {
+            fail ConfigError { message: "fps must be between 1 and 120 (got $fps_val)" }
+        }
+        cfg.fps = fps_val
+    }
+
+    if args.speed is .Some(speed_val) {
+        if speed_val <= 0.0 || speed_val > 200.0 {
+            fail ConfigError { message: "speed must be > 0 and <= 200 cells/sec" }
+        }
+        cfg.rain.speed_cps = speed_val
+    }
+
+    if args.density is .Some(dens_val) {
+        if dens_val < 0.05 || dens_val > 2.0 {
+            fail ConfigError { message: "density must be between 0.05 and 2.0" }
+        }
+        cfg.rain.density = dens_val
+    }
+
+    if args.length is .Some(len_val) {
+        if len_val < 2 || len_val > 300 {
+            fail ConfigError { message: "length must be between 2 and 300 cells" }
+        }
+        cfg.rain.length_cells = len_val
+    }
+
+    if args.softness is .Some(soft_val) {
+        cfg.trail.softness = clamp_f64(soft_val, 0.0, 1.0)
+    }
+
+    if args.decay is .Some(decay_val) {
+        cfg.trail.randomized_cleanup = clamp_f64(decay_val, 0.0, 1.0)
+    }
+
+    if args.gaps is .Some(gap_val) {
+        cfg.trail.irregularity = clamp_f64(gap_val, 0.0, 0.9)
+    }
+
+    if args.glyph_change_ms is .Some(ms_val) {
+        cfg.trail.glyph_change_ms = clamp_u64(ms_val, 0, 10000)
+    }
+
+    cfg.seed = args.seed
+    cfg
+}

@@ -1,0 +1,197 @@
+/// Unit and headless TUI rendering tests for `blood-matrix`.
+namespace blood_matrix
+
+test "terminal launch defaults to native background and ANSI terminal theme" {
+    let cfg = MatrixConfig.terminal_default()
+    assert cfg.palette.scheme is ColorScheme.Terminal
+    assert cfg.palette.background is BackgroundSpec.Native
+    assert !cfg.screensaver.enabled
+
+    let pal = resolve_palette(cfg.palette)
+    assert pal.use_ansi
+    assert pal.bg is terminal.Color.Default
+
+    let head = pal.style_for_cell(1.0, 0, std.sys.ColorDepth.Truecolor)
+    assert head.bg is terminal.Color.Default
+    assert head.fg is terminal.Color.Ansi { idx: terminal.ANSI_BRIGHT_WHITE }
+    assert (head.attr.bits & terminal.ATTR_BOLD.bits) != 0
+
+    let dim_tail = pal.style_for_cell(0.10, 18, std.sys.ColorDepth.Truecolor)
+    assert dim_tail.fg is terminal.Color.Ansi { idx: terminal.ANSI_GREEN }
+    assert (dim_tail.attr.bits & terminal.ATTR_DIM.bits) != 0
+}
+
+test "screensaver defaults to black background and truecolor Matrix green" {
+    let cfg = MatrixConfig.screensaver_default()
+    assert cfg.screensaver.enabled
+    assert cfg.palette.scheme is ColorScheme.Matrix
+    assert cfg.palette.background is BackgroundSpec.Solid { color: Rgb { r: 0, g: 0, b: 0 } }
+
+    let pal = resolve_palette(cfg.palette)
+    assert !pal.use_ansi
+    assert pal.bg is terminal.Color.Rgb { r: 0, g: 0, b: 0 }
+
+    let head = pal.style_for_cell(1.0, 0, std.sys.ColorDepth.Truecolor)
+    assert head.fg is terminal.Color.Rgb { r: 196, g: 255, b: 204 }
+    assert head.bg is terminal.Color.Rgb { r: 0, g: 0, b: 0 }
+}
+
+test "CLI scheme matrix enables dark background unless overridden to default" {
+    let p1 = try { cli.parse<CliArgs>(["--scheme", "matrix"])? } catch { _ => { assert false; return } }
+    let c1 = try { config_from_cli(p1)? } catch { _ => { assert false; return } }
+    assert c1.palette.scheme is ColorScheme.Matrix
+    assert c1.palette.background is BackgroundSpec.Solid { color: Rgb { r: 0, g: 0, b: 0 } }
+
+    let p2 = try { cli.parse<CliArgs>(["--scheme", "matrix", "--bg", "default"])? } catch { _ => { assert false; return } }
+    let c2 = try { config_from_cli(p2)? } catch { _ => { assert false; return } }
+    assert c2.palette.scheme is ColorScheme.Matrix
+    assert c2.palette.background is BackgroundSpec.Native
+
+    let p3 = try { cli.parse<CliArgs>(["--head", "#ffffff", "--trail", "#00ff88", "--bg", "#081008"])? } catch { _ => { assert false; return } }
+    let c3 = try { config_from_cli(p3)? } catch { _ => { assert false; return } }
+    let pal3 = resolve_palette(c3.palette)
+    assert !pal3.use_ansi
+    assert pal3.head_rgb == Rgb { r: 255, g: 255, b: 255 }
+    assert pal3.trail_rgb == Rgb { r: 0, g: 255, b: 136 }
+    assert pal3.bg is terminal.Color.Rgb { r: 8, g: 16, b: 8 }
+}
+
+test "charset tables infer stride 1 for halfwidth/nfi and stride 2 for fullwidth katakana" {
+    let half = CharsetTable.from_spec(CharsetSpec.Katakana)
+    assert half.col_stride == 1
+    assert half.chars.len() > 40
+
+    let full = CharsetTable.from_spec(CharsetSpec.Fullwidth)
+    assert full.col_stride == 2
+    assert full.chars.len() > 40
+
+    let nfi = CharsetTable.from_spec(CharsetSpec.Nfi)
+    assert nfi.col_stride == 1
+    assert nfi.chars.len() == 36
+}
+
+test "fixed-grid highlight invariant: revealed cells stay pinned to their row as head advances" {
+    let cfg = MatrixConfig.screensaver_default()
+    cfg.rain.density = 1.0
+    cfg.rain.max_streams = 1
+    cfg.rain.speed_cps = 10.0
+    cfg.rain.speed_variation = 0.0
+    cfg.rain.length_cells = 10
+    cfg.rain.length_variation = 0.0
+    cfg.trail.irregularity = 0.0
+    cfg.trail.randomized_cleanup = 0.0
+    cfg.trail.glyph_change_ms = 0
+
+    let sim = Simulation.new(cfg, 42u64)
+    sim.term_cols = 20
+    sim.term_rows = 20
+    sim.sim_cols = 20
+    sim.streams.push(Stream {
+        id: 1,
+        col: 5,
+        row_pos: 0.0,
+        last_row: -1,
+        speed: 10.0,
+        length: 10,
+        cells: Vec.with_capacity(16),
+    })
+
+    // Advance by 0.1s -> head moves to row 1 (revealing rows 0 and 1).
+    sim.update(0.1)
+    assert sim.streams[0].last_row == 1
+    assert sim.streams[0].cells.len() == 2
+    let row0_glyph = sim.streams[0].cells[0].glyph_idx
+    let row1_glyph = sim.streams[0].cells[1].glyph_idx
+    assert sim.streams[0].cells[0].row == 0
+    assert sim.streams[0].cells[1].row == 1
+
+    // Advance by three 0.1s ticks -> head moves to row 4; rows 0 and 1 stay pinned with same glyphs!
+    sim.update(0.1)
+    sim.update(0.1)
+    sim.update(0.1)
+    assert sim.streams[0].last_row == 4
+    assert sim.streams[0].cells.len() == 5
+    assert sim.streams[0].cells[0].row == 0
+    assert sim.streams[0].cells[0].glyph_idx == row0_glyph
+    assert sim.streams[0].cells[1].row == 1
+    assert sim.streams[0].cells[1].glyph_idx == row1_glyph
+    assert sim.streams[0].cells[4].row == 4
+}
+
+test "trail brightness monotonically decreases with distance and tail edge fades" {
+    let b0 = trail_brightness(0, 24, 0.7)
+    let b1 = trail_brightness(1, 24, 0.7)
+    let b8 = trail_brightness(8, 24, 0.7)
+    let b20 = trail_brightness(20, 24, 0.7)
+    assert b0 == 1.0
+    assert b1 < b0
+    assert b8 < b1
+    assert b20 < b8
+
+    let f0 = tail_fade_multiplier(0, 24)
+    let f1 = tail_fade_multiplier(1, 24)
+    let f5 = tail_fade_multiplier(5, 24)
+    assert f0 < f1
+    assert f1 < f5
+    assert f5 == 1.0
+}
+
+test "screensaver event dismissal respects grace period and exits on key, mouse motion, or focus loss" {
+    let cfg = MatrixConfig.screensaver_default()
+    let app = AppState.new(cfg, 7u64, 1_000_000_000u64)
+
+    let key_ev = terminal.Event.Key { code: 97u32, mods: 0, kind: terminal.KEY_PRESS }
+    let rel_ev = terminal.Event.Key { code: 97u32, mods: 0, kind: terminal.KEY_RELEASE }
+    let move_ev = terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0, col: 10, row: 10, mods: 0 }
+    let focus_lost = terminal.Event.Focus { gained: false }
+
+    // Inside 350ms grace window: ignored.
+    assert handle_event(mut app, key_ev, 1_100_000_000u64) is LoopAction.Continue
+    assert handle_event(mut app, move_ev, 1_200_000_000u64) is LoopAction.Continue
+    assert handle_event(mut app, focus_lost, 1_250_000_000u64) is LoopAction.Continue
+
+    // After 350ms grace window: key release ignored, key press / mouse move / focus loss dismiss.
+    let after = 1_500_000_000u64
+    assert handle_event(mut app, rel_ev, after) is LoopAction.Continue
+    assert handle_event(mut app, key_ev, after) is LoopAction.Quit
+    assert handle_event(mut app, focus_lost, after) is LoopAction.Quit
+
+    let moved_ev = terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0, col: 11, row: 10, mods: 0 }
+    assert handle_event(mut app, moved_ev, after) is LoopAction.Quit
+}
+
+test "headless tui canvas renders non-empty Matrix frame for both halfwidth and fullwidth" {
+    let cfg = MatrixConfig.screensaver_default()
+    let sim = Simulation.new(cfg, 123u64)
+    sim.resize(60, 20)
+    sim.snapshot_frame()
+    assert sim.frame_cells.len() > 0
+
+    let pal = resolve_palette(cfg.palette)
+    let app = tui.TestApp.new<AppMsg>(60, 20)
+    app.rt.paint_with_canvas(
+        0u64,
+        { mut v => draw_view(mut v) },
+        { d, l, mut g =>
+            tui.paint_each_canvas(d, l, mut g) { _slot, area, mut g =>
+                paint_rain_grid(sim, pal, std.sys.ColorDepth.Truecolor, area, mut g)
+            }
+        },
+    )
+    let _ = app.rt.commit()
+    assert app.rt.out.len() > 0
+
+    // Full-width katakana renders cleanly on 2-cell columns.
+    let fw_cfg = MatrixConfig.screensaver_default()
+    fw_cfg.charset = CharsetSpec.Fullwidth
+    let fw_sim = Simulation.new(fw_cfg, 123u64)
+    fw_sim.resize(60, 20)
+    fw_sim.snapshot_frame()
+    assert fw_sim.charset.col_stride == 2
+    assert fw_sim.sim_cols == 30
+    assert fw_sim.frame_cells.len() > 0
+    for i in 0..fw_sim.frame_cells.len() {
+        assert (fw_sim.frame_cells[i].term_col % 2) == 0
+        assert fw_sim.frame_cells[i].term_col + 2 <= 60
+    }
+}
