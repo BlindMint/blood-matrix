@@ -41,6 +41,11 @@ pub fn paint_rain_grid(
         let cell = sim.frame_cells[i]
         if cell.term_row >= h { continue }
         if cell.term_col + stride > w { continue }
+        // Drop virtually invisible tail cells so fully faded tips vanish cleanly even on
+        // semi-transparent terminal windows or 16-color ANSI terminals.
+        if cell.distance > 0 {
+            if cell.fade >= 0.96 || (pal.use_ansi && cell.fade >= 0.85) { continue }
+        }
         let st = pal.style_for_cell(cell.brightness, cell.distance, cell.fade, depth)
         terminal.put_char(mut g, x0 + cell.term_col, y0 + cell.term_row, cell.glyph, st)
     }

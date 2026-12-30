@@ -4,6 +4,70 @@
 /// and rich 24-bit truecolor Matrix ramps with graceful fallback for 256-color and 16-color TTYs.
 namespace blood_matrix
 
+/// Live terminal theme RGBs learned from Omarchy's `colors.toml` and/or OSC 4 / OSC 11 queries.
+@derive(Copy, std.Eq, std.Show)
+pub struct TermThemeColors {
+    pub bg: Option<Rgb> = .None,
+    pub green: Option<Rgb> = .None,
+    pub bright_green: Option<Rgb> = .None,
+    pub bright_white: Option<Rgb> = .None,
+}
+
+/// Converts a 24-bit `0xRRGGBB` integer into an `Rgb` triple.
+pub fn rgb_from_u32(rgb24: u32) -> Rgb {
+    Rgb {
+        r: ((rgb24 >> 16) & 0xffu32).to_u8(),
+        g: ((rgb24 >> 8) & 0xffu32).to_u8(),
+        b: (rgb24 & 0xffu32).to_u8(),
+    }
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        t[1..(t.len() - 1)].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn try_parse_hex_rgb(raw: str) -> Option<Rgb> {
+    try {
+        .Some(parse_hex_rgb(raw)?)
+    } catch {
+        ConfigError { .. } => .None,
+    }
+}
+
+/// Parses key colors (`background`, `green`, `bright_green`, `bright_foreground`, `foreground`)
+/// from an Omarchy `colors.toml` file.
+pub fn parse_omarchy_colors_toml(content: str) -> TermThemeColors {
+    let out = TermThemeColors {}
+    let fg_fallback: Option<Rgb> = .None
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let eq_pos = try { line.find("=")? } catch { NotFound => continue }
+        let key = line[0..eq_pos].trim()
+        let val = strip_quotes(line[(eq_pos + 1)..line.len()])
+        if try_parse_hex_rgb(val) is .Some(rgb) {
+            match key {
+                "background" => { out.bg = .Some(rgb) },
+                "green" => { out.green = .Some(rgb) },
+                "bright_green" => { out.bright_green = .Some(rgb) },
+                "bright_foreground" => { out.bright_white = .Some(rgb) },
+                "foreground" => { fg_fallback = .Some(rgb) },
+                _ => (),
+            }
+        }
+    }
+    if out.bright_white.is_none() {
+        out.bright_white = fg_fallback
+    }
+    out
+}
+
 /// Resolved runtime palette used by the renderer for every frame.
 @derive(Copy, std.Eq, std.Show)
 pub struct ResolvedPalette {
@@ -124,23 +188,44 @@ pub fn resolve_palette(cfg: PaletteConfig) -> ResolvedPalette {
     }
 }
 
-/// Returns a copy of `pal` using a terminal-probed OSC 11 background RGB (`0xRRGGBB`) as the
-/// faux-transparency fade target when `pal.bg` is `Color.Default` (native terminal background).
-pub fn ResolvedPalette.with_ground_rgb(pal: ResolvedPalette, rgb24: u32) -> ResolvedPalette {
-    if !(pal.bg is terminal.Color.Default) {
-        return pal
+/// Applies live terminal theme RGBs (from Omarchy's `colors.toml` and/or OSC 4 + OSC 11 queries):
+/// - Updates `bg_blend_rgb` when using native terminal background (`Color.Default`).
+/// - Upgrades `--scheme terminal` on Truecolor/C256 terminals to smooth truecolor foreground
+///   blending using the terminal's actual theme colors while keeping `bg = Color.Default`.
+pub fn ResolvedPalette.with_term_theme(
+    pal: ResolvedPalette,
+    theme: TermThemeColors,
+    depth: std.sys.ColorDepth,
+) -> ResolvedPalette {
+    let bg_blend = if (pal.bg is terminal.Color.Default) && (theme.bg is .Some(bg_rgb)) {
+        bg_rgb
+    } else {
+        pal.bg_blend_rgb
     }
-    let ground = Rgb {
-        r: ((rgb24 >> 16) & 0xffu32).to_u8(),
-        g: ((rgb24 >> 8) & 0xffu32).to_u8(),
-        b: (rgb24 & 0xffu32).to_u8(),
+
+    let can_rgb = (depth is std.sys.ColorDepth.Truecolor) || (depth is std.sys.ColorDepth.C256)
+    let has_theme_green = theme.green.is_some() || theme.bright_green.is_some()
+    if pal.use_ansi && can_rgb && theme.bg.is_some() && has_theme_green {
+        let trail = theme.green ?? (theme.bright_green ?? pal.trail_rgb)
+        let head = theme.bright_white ?? (theme.bright_green ?? trail)
+        return ResolvedPalette {
+            use_ansi: false,
+            head_rgb: head,
+            trail_rgb: trail,
+            bg: pal.bg,
+            bg_blend_rgb: bg_blend,
+            ansi_head: pal.ansi_head,
+            ansi_bright: pal.ansi_bright,
+            ansi_mid: pal.ansi_mid,
+        }
     }
+
     ResolvedPalette {
         use_ansi: pal.use_ansi,
         head_rgb: pal.head_rgb,
         trail_rgb: pal.trail_rgb,
         bg: pal.bg,
-        bg_blend_rgb: ground,
+        bg_blend_rgb: bg_blend,
         ansi_head: pal.ansi_head,
         ansi_bright: pal.ansi_bright,
         ansi_mid: pal.ansi_mid,
@@ -286,15 +371,16 @@ pub fn ResolvedPalette.style_for_cell(
     // Truecolor (or 256-color quantized) gradient:
     // - Head uses `head_rgb` + bold.
     // - Immediate neck (1-2 cells behind head) gets a subtle bloom toward `head_rgb`.
-    // - Older cells scale along `brightness`, then blend toward `bg_blend_rgb` by `fade_amt`
-    //   to produce smooth end-of-stream faux transparency into the background.
+    // - Trail body blends between `bg_blend_rgb` and `trail_rgb` by `floor_b` (so dimmed trails
+    //   naturally merge toward non-black terminal themes like Catppuccin `#1e1e2e`), then applies
+    //   end-of-stream `fade_amt` toward `bg_blend_rgb` for smooth faux transparency.
     let rgb = if is_head {
         pal.head_rgb
     } else {
         let floor_b = clamp_f64(0.14 + 0.86 * brightness, 0.08, 1.0)
-        let base_r = scale_u8(pal.trail_rgb.r, floor_b)
-        let base_g = scale_u8(pal.trail_rgb.g, floor_b)
-        let base_b = scale_u8(pal.trail_rgb.b, floor_b)
+        let base_r = lerp_u8(pal.bg_blend_rgb.r, pal.trail_rgb.r, floor_b)
+        let base_g = lerp_u8(pal.bg_blend_rgb.g, pal.trail_rgb.g, floor_b)
+        let base_b = lerp_u8(pal.bg_blend_rgb.b, pal.trail_rgb.b, floor_b)
         let neck_mix = if distance == 1 { 0.42 } else if distance == 2 { 0.18 } else { 0.0 }
         let lit = if neck_mix > 0.0 {
             Rgb {

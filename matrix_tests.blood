@@ -151,7 +151,8 @@ test "trail brightness monotonically decreases and end-of-stream fade blends int
     // Native terminal background uses probed OSC 11 ground RGB as fade target.
     let nat_cfg = MatrixConfig.terminal_default()
     nat_cfg.palette.trail_override = .Some(Rgb { r: 0, g: 200, b: 40 })
-    let nat_pal = resolve_palette(nat_cfg.palette).with_ground_rgb(0x121820u32)
+    let nat_theme = TermThemeColors { bg: .Some(rgb_from_u32(0x121820u32)) }
+    let nat_pal = resolve_palette(nat_cfg.palette).with_term_theme(nat_theme, std.sys.ColorDepth.Truecolor)
     let nat_vanished = nat_pal.style_for_cell(0.5, 20, 1.0, std.sys.ColorDepth.Truecolor)
     assert nat_vanished.fg is terminal.Color.Rgb { r: 18, g: 24, b: 32 }
     assert nat_vanished.bg is terminal.Color.Default
@@ -165,6 +166,48 @@ test "trail brightness monotonically decreases and end-of-stream fade blends int
     assert c.trail.fade_start == 0.6
     assert c.rain.speed_variation == 0.7
     assert c.rain.length_variation == 0.05
+}
+
+test "terminal mode upgrades to truecolor theme fade via Omarchy colors.toml and OSC 4/11" {
+    let toml = """
+mode = "dark"
+background = "#1e1e2e"
+foreground = "#cdd6f4"
+bright_foreground = "#cdd6f4"
+green = "#a6e3a1"
+bright_green = "#a6e3a1"
+"""
+    let theme = parse_omarchy_colors_toml(toml)
+    assert theme.bg == .Some(Rgb { r: 30, g: 30, b: 46 })
+    assert theme.green == .Some(Rgb { r: 166, g: 227, b: 161 })
+    assert theme.bright_white == .Some(Rgb { r: 205, g: 214, b: 244 })
+
+    let base_pal = resolve_palette(MatrixConfig.terminal_default().palette)
+    assert base_pal.use_ansi
+
+    let live_pal = base_pal.with_term_theme(theme, std.sys.ColorDepth.Truecolor)
+    assert !live_pal.use_ansi
+    assert live_pal.bg is terminal.Color.Default
+    assert live_pal.bg_blend_rgb == Rgb { r: 30, g: 30, b: 46 }
+    assert live_pal.head_rgb == Rgb { r: 205, g: 214, b: 244 }
+    assert live_pal.trail_rgb == Rgb { r: 166, g: 227, b: 161 }
+
+    // At fade = 1.0, foreground blends smoothly into the Catppuccin #1e1e2e terminal background.
+    let tail_end = live_pal.style_for_cell(0.5, 25, 1.0, std.sys.ColorDepth.Truecolor)
+    assert tail_end.fg is terminal.Color.Rgb { r: 30, g: 30, b: 46 }
+    assert tail_end.bg is terminal.Color.Default
+
+    // OSC 4 / OSC 11 events update AppState.term_theme live.
+    let app = AppState.new(MatrixConfig.terminal_default(), 1u64, 0u64)
+    assert !note_terminal_theme_event(mut app, terminal.Event.Palette { slot: terminal.ANSI_GREEN, rgb: 0x00aa44u32 })
+    assert !note_terminal_theme_event(mut app, terminal.Event.Palette { slot: terminal.ANSI_BRIGHT_WHITE, rgb: 0xeeffeeu32 })
+    assert !note_terminal_theme_event(mut app, terminal.Event.Background { light: false, rgb: .Some(0x10141cu32) })
+    assert app.term_theme.green == .Some(Rgb { r: 0, g: 170, b: 68 })
+    assert app.term_theme.bright_white == .Some(Rgb { r: 238, g: 255, b: 238 })
+    assert app.term_theme.bg == .Some(Rgb { r: 16, g: 20, b: 28 })
+
+    // DEC 2031 theme-change report (rgb: None) requests OSC 4 re-probe.
+    assert note_terminal_theme_event(mut app, terminal.Event.Background { light: true, rgb: .None })
 }
 
 test "decay-start and decay-span bounds and CLI flags work as expected" {

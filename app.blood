@@ -9,6 +9,7 @@ namespace blood_matrix
 pub struct AppState {
     pub config: MatrixConfig,
     pub palette: ResolvedPalette,
+    pub term_theme: TermThemeColors,
     pub sim: Simulation,
     pub paused: bool,
     pub started_ns: u64,
@@ -32,6 +33,7 @@ pub fn AppState.new(config: MatrixConfig, seed: u64, started_ns: u64) -> AppStat
     AppState {
         config: config.clone(),
         palette,
+        term_theme: TermThemeColors {},
         sim,
         paused: false,
         started_ns,
@@ -39,6 +41,34 @@ pub fn AppState.new(config: MatrixConfig, seed: u64, started_ns: u64) -> AppStat
         first_mouse_seen: false,
         last_mouse_col: 0,
         last_mouse_row: 0,
+    }
+}
+
+/// Updates `app.term_theme` from terminal OSC 4 (`Event.Palette`) and OSC 11 (`Event.Background`)
+/// replies. Returns `true` when the terminal signaled a live theme change with no inline RGB
+/// (DEC 2031) so the host loop should re-query OSC 4 palette slots.
+pub fn note_terminal_theme_event(mut app: AppState, ev: terminal.Event) -> bool {
+    match ev {
+        terminal.Event.Palette { slot, rgb } => {
+            let c = rgb_from_u32(rgb)
+            if slot == terminal.ANSI_GREEN {
+                app.term_theme.green = .Some(c)
+            } else if slot == terminal.ANSI_BRIGHT_GREEN {
+                app.term_theme.bright_green = .Some(c)
+            } else if slot == terminal.ANSI_BRIGHT_WHITE {
+                app.term_theme.bright_white = .Some(c)
+            }
+            false
+        },
+        terminal.Event.Background { light: _, rgb } => {
+            if rgb is .Some(bg_u32) {
+                app.term_theme.bg = .Some(rgb_from_u32(bg_u32))
+                false
+            } else {
+                true
+            }
+        },
+        _ => false,
     }
 }
 
@@ -152,9 +182,33 @@ priv fn min_nonzero_deadline(a: u64, b: u64) -> u64 {
     if a == 0 { b } else if b == 0 { a } else if a < b { a } else { b }
 }
 
+/// Sends standard XTerm OSC 4 queries for ANSI green (2), bright green (10), and bright white (15).
+priv fn write_osc4_theme_query(mut h: terminal.Host) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let _ = h.write(b"\x1b]4;2;?\x1b\\\x1b]4;10;?\x1b\\\x1b]4;15;?\x1b\\")
+}
+
+/// Attempts to seed terminal theme RGBs from Omarchy's active `colors.toml` so frame 0 already
+/// matches the desktop theme before the terminal's OSC 4 / OSC 11 replies arrive.
+priv fn load_omarchy_theme_colors() -> TermThemeColors needs { std.sys.Env, std.sys.Fs } {
+    let base = if std.sys.Env.var("XDG_STATE_HOME") is .Some(dir) && !dir.is_empty() {
+        dir
+    } else if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        std.path.join(home, ".local/state")
+    } else {
+        return TermThemeColors {}
+    }
+    let path = std.path.join(base, "omarchy/current/theme/colors.toml")
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return TermThemeColors {},
+    }
+    parse_omarchy_colors_toml(text)
+}
+
 /// Runs the live terminal Matrix rain loop until exit or TTY closure.
 pub fn run_app(config: MatrixConfig, seed: u64) -> u8
-    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env }
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs }
 {
     let run_cfg = tui.RunConfig {
         alt_screen: true,
@@ -192,6 +246,12 @@ pub fn run_app(config: MatrixConfig, seed: u64) -> u8
 
     let started = h.now()
     let app = AppState.new(config, seed, started)
+    let want_theme_probe = (app.config.palette.scheme is ColorScheme.Terminal)
+        || (app.config.palette.background is BackgroundSpec.Native)
+    if want_theme_probe {
+        app.term_theme = load_omarchy_theme_colors()
+        write_osc4_theme_query(mut h)
+    }
     app.sim.resize(rt.cols.to_u64(), rt.rows.to_u64())
 
     let fps = clamp_u64(app.config.fps, 1, 120)
@@ -231,11 +291,11 @@ pub fn run_app(config: MatrixConfig, seed: u64) -> u8
             app.sim.snapshot_frame()
 
             let depth = rt.caps.color
-            let pal = if rt.ground.rgb is .Some(g_rgb) {
-                app.palette.with_ground_rgb(g_rgb)
-            } else {
-                app.palette
+            let theme_now = app.term_theme
+            if theme_now.bg.is_none() && (rt.ground.rgb is .Some(g_rgb)) {
+                theme_now.bg = .Some(rgb_from_u32(g_rgb))
             }
+            let pal = app.palette.with_term_theme(theme_now, depth)
             rt.paint_with_canvas(
                 now,
                 { mut v => draw_view(mut v) },
@@ -271,6 +331,9 @@ pub fn run_app(config: MatrixConfig, seed: u64) -> u8
             for i in 0..events.len() {
                 let ev = events[i]
                 let _ = rt.route_event(ev)
+                if note_terminal_theme_event(mut app, ev) && want_theme_probe {
+                    write_osc4_theme_query(mut h)
+                }
                 let cur_cols = rt.cols.to_u64()
                 let cur_rows = rt.rows.to_u64()
                 if app.sim.term_cols != cur_cols || app.sim.term_rows != cur_rows {
