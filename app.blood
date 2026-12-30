@@ -87,6 +87,14 @@ priv fn is_ctrl_c(ev: terminal.Event) -> bool {
     false
 }
 
+priv fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Minimum Manhattan cell distance required for `MOUSE_MOVE` to dismiss screensaver mode,
+/// preventing 1-cell optical sensor jitter or tiny desk bumps from triggering false exits.
+priv const MOUSE_MOVE_DISMISS_CELLS: u32 = 2u32
+
 /// Pure event-handling step shared by live runs and deterministic unit tests.
 pub fn handle_event(mut app: AppState, ev: terminal.Event, now_ns: u64) -> LoopAction {
     if is_ctrl_c(ev) {
@@ -114,19 +122,14 @@ pub fn handle_event(mut app: AppState, ev: terminal.Event, now_ns: u64) -> LoopA
                     return LoopAction.Continue
                 }
                 if (kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_DRAG) && app.config.screensaver.dismiss_on_mouse_move {
-                    if elapsed_ns < grace_ns {
+                    if elapsed_ns < grace_ns || !app.first_mouse_seen {
                         app.first_mouse_seen = true
                         app.last_mouse_col = col
                         app.last_mouse_row = row
                         return LoopAction.Continue
                     }
-                    if !app.first_mouse_seen {
-                        app.first_mouse_seen = true
-                        app.last_mouse_col = col
-                        app.last_mouse_row = row
-                        return LoopAction.Quit
-                    }
-                    if col != app.last_mouse_col || row != app.last_mouse_row {
+                    let dist = abs_diff_u32(col, app.last_mouse_col) + abs_diff_u32(row, app.last_mouse_row)
+                    if dist >= MOUSE_MOVE_DISMISS_CELLS {
                         app.last_mouse_col = col
                         app.last_mouse_row = row
                         return LoopAction.Quit
@@ -135,7 +138,7 @@ pub fn handle_event(mut app: AppState, ev: terminal.Event, now_ns: u64) -> LoopA
                 return LoopAction.Continue
             },
             terminal.Event.Focus { gained } => {
-                if !gained && elapsed_ns >= grace_ns {
+                if !gained && app.config.screensaver.dismiss_on_focus_loss && elapsed_ns >= grace_ns {
                     return LoopAction.Quit
                 }
                 return LoopAction.Continue

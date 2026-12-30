@@ -322,14 +322,25 @@ test "screensaver event dismissal respects grace period and exits on key, mouse 
     assert handle_event(mut app, move_ev, 1_200_000_000u64) is LoopAction.Continue
     assert handle_event(mut app, focus_lost, 1_250_000_000u64) is LoopAction.Continue
 
-    // After 350ms grace window: key release ignored, key press / mouse move / focus loss dismiss.
+    // After 350ms grace window: key release ignored, key press / focus loss dismiss.
     let after = 1_500_000_000u64
     assert handle_event(mut app, rel_ev, after) is LoopAction.Continue
     assert handle_event(mut app, key_ev, after) is LoopAction.Quit
     assert handle_event(mut app, focus_lost, after) is LoopAction.Quit
 
-    let moved_ev = terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0, col: 11, row: 10, mods: 0 }
+    // 1-cell mouse jitter is ignored; moving >= 2 cells dismisses cleanly.
+    let jitter_ev = terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0, col: 11, row: 10, mods: 0 }
+    assert handle_event(mut app, jitter_ev, after) is LoopAction.Continue
+    let moved_ev = terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0, col: 12, row: 10, mods: 0 }
     assert handle_event(mut app, moved_ev, after) is LoopAction.Quit
+
+    // Multi-monitor --no-focus-dismiss ignores focus loss while still dismissing on keys.
+    let mm_parsed = try { cli.parse<CliArgs>(["--screensaver", "--no-focus-dismiss"])? } catch { _ => { assert false; return } }
+    let mm_cfg = try { config_from_cli(mm_parsed)? } catch { _ => { assert false; return } }
+    assert !mm_cfg.screensaver.dismiss_on_focus_loss
+    let mm_app = AppState.new(mm_cfg, 8u64, 1_000_000_000u64)
+    assert handle_event(mut mm_app, focus_lost, after) is LoopAction.Continue
+    assert handle_event(mut mm_app, key_ev, after) is LoopAction.Quit
 }
 
 test "headless tui canvas renders non-empty Matrix frame for both halfwidth and fullwidth" {

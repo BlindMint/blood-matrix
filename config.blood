@@ -105,6 +105,7 @@ pub struct ScreensaverConfig {
     pub enabled: bool = false,
     pub grace_ms: u64 = 350,
     pub dismiss_on_mouse_move: bool = true,
+    pub dismiss_on_focus_loss: bool = true,
 }
 
 /// Top-level runtime configuration for `blood-matrix`.
@@ -193,6 +194,9 @@ pub struct CliArgs {
 
     @cli.Command(long: "no-mouse-dismiss", help: "In screensaver mode, ignore mouse movement (still exits on click/key/focus loss)")
     pub no_mouse_dismiss: bool,
+
+    @cli.Command(long: "no-focus-dismiss", help: "In screensaver mode, ignore focus loss (used by multi-monitor launchers)")
+    pub no_focus_dismiss: bool,
 }
 
 /// Clamps an `f64` value into `[lo, hi]`.
@@ -282,6 +286,7 @@ pub fn MatrixConfig.screensaver_default() -> MatrixConfig {
             enabled: true,
             grace_ms: 350,
             dismiss_on_mouse_move: true,
+            dismiss_on_focus_loss: true,
         },
     }
 }
@@ -296,6 +301,10 @@ pub fn config_from_cli(args: CliArgs) -> MatrixConfig fails { ConfigError } {
 
     if args.no_mouse_dismiss {
         cfg.screensaver.dismiss_on_mouse_move = false
+    }
+
+    if args.no_focus_dismiss {
+        cfg.screensaver.dismiss_on_focus_loss = false
     }
 
     if args.scheme is .Some(scheme_str) {
